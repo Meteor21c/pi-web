@@ -6,6 +6,7 @@ import { useI18n } from "@/hooks/useI18n";
 import type { NamedProject, ProjectSnapshot } from "@/lib/projects";
 import { DirectoryPicker } from "./DirectoryPicker";
 import { ConfigButton, ConfigPanelShell } from "./SettingsUi";
+import { ArchivedIcon } from "./DesktopProjectLifecycle";
 
 interface NavigationProps {
   projects: NamedProject[];
@@ -15,6 +16,7 @@ interface NavigationProps {
   onNewProject: () => void;
   onEditProject: (project: NamedProject) => void;
   onNewChat: () => void;
+  archive?: { selected: boolean; onSelect: () => void };
 }
 
 const actionClass = "flex size-7 shrink-0 items-center justify-center rounded-md text-text-muted hover:bg-bg-selected hover:text-accent focus-visible:outline-2 focus-visible:outline-accent";
@@ -49,7 +51,7 @@ function ChatIcon() {
   return <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" className="shrink-0" aria-hidden="true"><path d="M2 3.5h12v8H7l-3 2.5v-2.5H2Z" /></svg>;
 }
 
-export function ProjectNavigation({ projects, activeId, activity, onSelect, onNewProject, onEditProject, onNewChat }: NavigationProps) {
+export function ProjectNavigation({ projects, activeId, activity, onSelect, onNewProject, onEditProject, onNewChat, archive }: NavigationProps) {
   const { t } = useI18n();
   return (
     <nav aria-label={t("projects.navigation")} className="mb-2 flex min-w-0 flex-col gap-0.5">
@@ -61,6 +63,11 @@ export function ProjectNavigation({ projects, activeId, activity, onSelect, onNe
         <div className="max-h-[min(22vh,140px)] overflow-y-auto">
           {projects.map((project) => (
             <ProjectNavRow key={project.id} label={project.name} icon={<FolderIcon />} selected={activeId === project.id} onClick={() => onSelect(project.id)}>
+              {archive && Boolean(project.unavailableDirectories?.length) && (
+                <span role="img" tabIndex={0} className="shrink-0 rounded px-0.5 text-amber-600 focus-visible:outline-2 focus-visible:outline-accent" title={t("projects.unavailableHint")} aria-label={t("projects.unavailableHint")}>
+                  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.35" aria-hidden="true"><path d="M7.1 2.8 1.6 12a1 1 0 0 0 .9 1.5h11a1 1 0 0 0 .9-1.5L8.9 2.8a1 1 0 0 0-1.8 0Z" /><path d="M8 6v3.2m0 1.5v.9" /></svg>
+                </span>
+              )}
               {activity(project.id)}
               <button type="button" className={actionClass} title={t("projects.edit", { name: project.name })} aria-label={t("projects.edit", { name: project.name })} onClick={() => onEditProject(project)}>
                 <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="3" cy="8" r="1.2" /><circle cx="8" cy="8" r="1.2" /><circle cx="13" cy="8" r="1.2" /></svg>
@@ -73,6 +80,7 @@ export function ProjectNavigation({ projects, activeId, activity, onSelect, onNe
         {activity(null)}
         <button type="button" className={actionClass} title={t("projects.newStandalone")} aria-label={t("projects.newStandalone")} onClick={onNewChat}><PlusIcon /></button>
       </ProjectNavRow>
+      {archive && <ProjectNavRow label={t("projects.archive")} icon={<ArchivedIcon />} selected={archive.selected} onClick={archive.onSelect} />}
     </nav>
   );
 }
@@ -93,11 +101,13 @@ async function saveProjectChange(url: string, method: "POST" | "PATCH", body: ob
 
 const inputClass = "w-full min-w-0 rounded-md border border-border bg-bg-panel px-2.5 py-2 text-sm text-text focus-visible:outline-2 focus-visible:outline-accent";
 
-export function ProjectEditor({ project, initialPath, onSaved, onClose }: {
+export function ProjectEditor({ project, initialPath, onSaved, onClose, onArchive, onDelete }: {
   project: NamedProject | null;
   initialPath?: string;
   onSaved: (snapshot: ProjectSnapshot, created?: NamedProject) => void;
   onClose: () => void;
+  onArchive?: (project: NamedProject) => void;
+  onDelete?: (project: NamedProject) => void;
 }) {
   const { t } = useI18n();
   const [name, setName] = useState(project?.name ?? "");
@@ -172,7 +182,11 @@ export function ProjectEditor({ project, initialPath, onSaved, onClose }: {
           <ConfigButton type="button" size="small" disabled={busy} onClick={() => void chooseDirectory()}>{t("projects.addFolder")}</ConfigButton>
         </fieldset>
         {error && <p role="alert" className="text-xs text-red-500">{error}</p>}
-        <div className="flex justify-end gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          {project && onArchive && onDelete && <div className="mr-auto flex items-center gap-2">
+            <button type="button" className="rounded px-2 py-1.5 text-xs text-text-muted hover:bg-bg-hover" disabled={busy} onClick={() => onArchive(project)}>{t("projects.archiveProject")}</button>
+            <button type="button" className="rounded px-2 py-1.5 text-xs text-red-500 hover:bg-bg-hover" disabled={busy} onClick={() => onDelete(project)}>{t("projects.deleteProject")}</button>
+          </div>}
           <ConfigButton type="button" disabled={busy} onClick={onClose}>{t("i18n.cancel")}</ConfigButton>
           <ConfigButton type="submit" variant="primary" disabled={busy || !name.trim() || !defaultDirectory}>{t("projects.save")}</ConfigButton>
         </div>

@@ -7,6 +7,8 @@ import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security"
 import { getPluginSessionManager } from "@/lib/plugin-session-manager";
 import { appendSessionImageModelSelection, readSessionImageModelSelection } from "@/lib/session-image-model-selection";
 import { invalidateSessionListCache } from "@/lib/session-reader";
+import { desktopProjectLifecycleEnabled, desktopProjectSessionBlocked } from "@/lib/project-store";
+import { readSideQuestionMeta } from "@/lib/session-side-question";
 
 export const dynamic = "force-dynamic";
 
@@ -56,7 +58,11 @@ export async function PATCH(request: Request) {
         return NextResponse.json({ error: "sessionId must be a non-empty string" }, { status: 400 });
       }
       const sessionManager = await getPluginSessionManager(body.sessionId.trim());
+      if (desktopProjectSessionBlocked(body.sessionId.trim())) return NextResponse.json({ error: "Restore this chat before editing it" }, { status: 409 });
       if (!sessionManager) return NextResponse.json({ error: "Session not found" }, { status: 404 });
+      if (desktopProjectLifecycleEnabled() && readSideQuestionMeta(sessionManager.getEntries() as never, body.sessionId.trim())) {
+        return NextResponse.json({ error: "Side chats use the parent conversation's image model" }, { status: 409 });
+      }
       const target = getRelayImageGenerationStatus().models.find((model) => (
         model.providerId === providerId && model.modelId === modelId
       ));

@@ -5,8 +5,10 @@ const { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, session, shell }
 const { fork } = require("node:child_process");
 const { randomBytes } = require("node:crypto");
 const { createWriteStream, mkdirSync } = require("node:fs");
-const { delimiter, join } = require("node:path");
+const { homedir } = require("node:os");
+const { delimiter, dirname, join, resolve } = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
+const { createSessionStorage } = require("./session-storage.cjs");
 
 const title = "MeteorAgent Beta";
 const appId = "fun.meteor21c.magent.desktop.beta";
@@ -30,12 +32,17 @@ if (profilePath) {
   app.setPath("userData", profilePath);
 }
 
+const agentDir = resolve(process.env.PI_CODING_AGENT_DIR?.replace(/^~(?=$|[/\\])/, homedir()) || join(homedir(), ".pi", "agent"));
+const installDirectory = onWindows ? dirname(process.execPath) : resolve(process.resourcesPath, "../..");
+const sessionStorage = createSessionStorage(app.getPath("userData"), join(agentDir, "sessions"), installDirectory);
+
 let mainWindow;
 let backend;
 let log;
 let logPath;
 let authenticated = false;
 let quitting = false;
+let sessionStorageChanging = false;
 
 function parseUrl(value) {
   try {
@@ -178,7 +185,7 @@ async function authenticateBackend(password) {
   throw new Error("无法连接本地服务。");
 }
 
-function serverEnvironment(password) {
+function serverEnvironment(password, storage) {
   const env = { ...process.env };
   const pathKey = onWindows ? "Path" : "PATH";
   const inheritedPath = onWindows
@@ -200,12 +207,14 @@ function serverEnvironment(password) {
     METEORAGENT_LAUNCH_HOSTNAME: host,
     PI_WEB_PASSWORD: password,
     METEORAGENT_DESKTOP_PLATFORM: onWindows ? "windows-x64" : "macos-arm64",
+    METEORAGENT_DESKTOP_SESSIONS_DIR: storage.directory ?? "",
+    METEORAGENT_DESKTOP_PREVIOUS_SESSIONS_DIRS: JSON.stringify(storage.previous),
     PI_WEB_DISABLE_SELF_UPDATE: "1",
     PI_WEB_DISABLE_RESTART: "1",
   };
 }
 
-async function startBackend() {
+async function startBackend(storage) {
   const password = randomBytes(32).toString("hex");
   logPath = join(app.getPath("userData"), "backend.log");
   log = createWriteStream(logPath, { flags: "a", mode: 0o600 });
@@ -216,7 +225,7 @@ async function startBackend() {
     execArgv: [],
     windowsHide: true,
     stdio: ["ignore", "pipe", "pipe", "ipc"],
-    env: serverEnvironment(password),
+    env: serverEnvironment(password, storage),
   });
   backend.stdout.pipe(log, { end: false });
   backend.stderr.pipe(log, { end: false });
@@ -256,16 +265,46 @@ function reportStartupError(error) {
   app.quit();
 }
 
+function requireMainWindow(event) {
+  const window = mainWindow;
+  const frame = event.senderFrame;
+  if (!window || window.isDestroyed() || event.sender !== window.webContents
+    || !frame || frame !== window.webContents.mainFrame || !isLocal(frame.url)) {
+    throw new Error("This action requires the main MeteorAgent window.");
+  }
+  return window;
+}
+
 async function start() {
   ipcMain.handle("magent:select-directory", async (event) => {
-    const window = mainWindow;
-    const frame = event.senderFrame;
-    if (!window || window.isDestroyed() || event.sender !== window.webContents
-      || !frame || frame !== window.webContents.mainFrame || !isLocal(frame.url)) {
-      throw new Error("Folder selection requires the main MeteorAgent window.");
-    }
+    const window = requireMainWindow(event);
     const selected = await dialog.showOpenDialog(window, { properties: ["openDirectory"] });
     return selected.canceled ? null : selected.filePaths[0] ?? null;
+  });
+  ipcMain.handle("magent:session-storage", (event) => {
+    requireMainWindow(event);
+    return sessionStorage.get();
+  });
+  ipcMain.handle("magent:choose-session-storage", async (event) => {
+    const window = requireMainWindow(event);
+    if (sessionStorageChanging) return null;
+    sessionStorageChanging = true;
+    try {
+      const selected = await dialog.showOpenDialog(window, { properties: ["openDirectory", "createDirectory"] });
+      return selected.canceled || !selected.filePaths[0] ? null : await sessionStorage.choose(selected.filePaths[0]);
+    } finally {
+      sessionStorageChanging = false;
+    }
+  });
+  ipcMain.handle("magent:cancel-session-storage", async (event) => {
+    requireMainWindow(event);
+    if (sessionStorageChanging) return null;
+    sessionStorageChanging = true;
+    try {
+      return await sessionStorage.cancel();
+    } finally {
+      sessionStorageChanging = false;
+    }
   });
   // HTTP cookies are scoped to a host, so keep this profile's loopback requests
   // on the desktop service's port.
@@ -298,7 +337,7 @@ async function start() {
     { role: "viewMenu" },
     { role: "windowMenu" },
   ]));
-  await startBackend();
+  await startBackend(await sessionStorage.prepare());
   await showWindow();
 }
 

@@ -28,6 +28,7 @@ import { PluginsConfig } from "./PluginsConfig";
 import { PromptPresetsConfig } from "./PromptPresetsConfig";
 import { ConfigButton, ConfigSwitch } from "./SettingsUi";
 import { RelayAccountSettings } from "./RelayAccountSettings";
+import { DesktopSessionStorageSettings } from "./DesktopSessionStorageSettings";
 import { useUiScale, type UiScaleOption } from "@/hooks/useUiScale";
 
 const UI_SCALE_CHOICES: Array<{ id: UiScaleOption }> = [
@@ -168,6 +169,7 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled, 
     <div className="settings-general">
       <h2 className="settings-general-title">{t("settings.general")}</h2>
       <RelayAccountSettings />
+      <DesktopSessionStorageSettings />
 
       <section className="settings-general-section">
         <h3 className="settings-general-heading">{t("settings.appearance")}</h3>

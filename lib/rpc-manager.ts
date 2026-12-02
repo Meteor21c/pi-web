@@ -1,11 +1,13 @@
 import { getCurrentSystemMessage, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import { createAgentSessionFromServices, createAgentSessionServices, defineTool, getAgentDir, initTheme, SessionManager, SettingsManager, Theme } from "@earendil-works/pi-coding-agent";
+import { createSessionStorageDirectory } from "./session-storage";
+import { projectSessionReferences } from "./session-reference";
 import { Type } from "typebox";
 import { KeybindingsManager as TuiKeybindingsManager, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
 import { createHash, randomUUID } from "crypto";
 import { isDeepStrictEqual } from "node:util";
-import { existsSync, realpathSync } from "fs";
+import { existsSync, realpathSync, statSync } from "fs";
 import { resolve } from "path";
 import { validateAgentImages } from "./image-attachments";
 import { AgentInputQueue } from "./agent-input-queue";
@@ -24,11 +26,12 @@ import {
   createProjectCommandBashOperations,
   preferUserBashExtension,
 } from "./project-command-env";
-import { cacheSessionPath, getLatestModelChange, invalidateSessionListCache, persistPreparedSession, resolveSessionPath } from "./session-reader";
+import { cacheSessionPath, getLatestModelChange, invalidateSessionListCache, persistPreparedSession, resolveSessionIdByPath, resolveSessionPath } from "./session-reader";
 import { SESSION_FORK_ORIGIN_TYPE, type SessionForkOrigin } from "./session-fork-origin";
+import { SESSION_SIDE_QUESTION_TYPE, SIDE_QUESTION_APPROVAL_TYPE, readSideQuestionApproval, readSideQuestionMeta, sideQuestionTitle, type SideQuestionMeta } from "./session-side-question";
 import { formatSessionForkTitle, prepareSessionForkOrigin } from "./session-fork-store";
 import { getProjectTrustStatus, projectTrustReloadOptions } from "./project-trust";
-import { getActiveProjectRoots, getNamedProject, getProjectSnapshot, isProjectDirectory, sessionProjectId, setSessionProject } from "./project-store";
+import { desktopProjectSessionBlocked, getActiveProjectRoots, getNamedProject, getProjectSnapshot, isProjectDirectory, sessionProjectId, setSessionProject } from "./project-store";
 import { allowsProjectToolPath, isProjectFileTool } from "./project-tool-paths";
 import { getStandaloneChatDirectory } from "./standalone-chat-directory";
 import { persistExplicitStartupPreferences } from "./startup-preferences";
@@ -73,7 +76,8 @@ import { installToolFileChangeTracking } from "./tool-file-change";
 import { resolveShellTools } from "./powershell-settings";
 import { CHAT_ONLY_RESOURCE_LOADER_OPTIONS, contextFilesSystemPrompt } from "./chat-only";
 import { createSessionScopedSettingsManager } from "./plugin-activation";
-import { withRelayImageGenerationSession } from "./relay-image-generation";
+import { getRelayImageGenerationStatus, withRelayImageGenerationSession } from "./relay-image-generation";
+import { appendSessionImageModelSelection, readSessionImageModelSelection, type SessionImageModelSelection } from "./session-image-model-selection";
 import { appendRelayImageBillingEntries } from "./relay-image-billing";
 import { createRelaySummaryPolicyExtension, installRelayResponseRepair } from "./relay-responses";
 import { withProviderDefaultThinking } from "./model-auto-reasoning";
@@ -217,6 +221,7 @@ type AgentSessionWrapperOptions = {
   chatOnly?: boolean;
   onAgentRunComplete?: AgentRunCompleteListener;
   suppressCompletionNotifications?: boolean;
+  loadedSideQuestionImageAlias?: string;
 };
 
 const IDLE_RESET_EVENT_TYPES = new Set([
@@ -260,6 +265,51 @@ const AUTO_APPROVABLE_COMPUTER_ACTIONS = new Set([
 ]);
 
 const SESSION_REPLACEMENT_COMMAND_TYPES = new Set(["fork", "clone"]);
+
+function desktopRuntime(): boolean {
+  const platform = process.env.METEORAGENT_DESKTOP_PLATFORM;
+  return platform === "macos-arm64" || platform === "windows-x64";
+}
+
+const sideQuestionSettingsCache = new Map<string, {
+  fingerprint: string;
+  approvalPolicy?: ComputerUseApprovalPolicy;
+  imageSelection?: SessionImageModelSelection;
+}>();
+
+async function readSideQuestionParentSettings(id: string) {
+  const readOptions = (entries: readonly SessionEntry[]) => ({
+    approvalPolicy: readSideQuestionApproval(entries, id),
+    imageSelection: readSessionImageModelSelection(entries),
+  });
+  const parent = getRpcSession(id);
+  if (parent?.isAlive()) return readOptions(parent.inner.sessionManager.getEntries() as unknown as SessionEntry[]);
+  try {
+    const path = await resolveSessionPath(id);
+    if (!path) return;
+    const { size, mtimeMs } = statSync(path);
+    const fingerprint = `${size}:${mtimeMs}`;
+    const cached = sideQuestionSettingsCache.get(path);
+    if (cached?.fingerprint === fingerprint) return cached;
+    const settings = { fingerprint, ...readOptions(SessionManager.open(path).getEntries() as unknown as SessionEntry[]) };
+    if (sideQuestionSettingsCache.size >= 64) sideQuestionSettingsCache.delete(sideQuestionSettingsCache.keys().next().value!);
+    sideQuestionSettingsCache.set(path, settings);
+    return settings;
+  } catch { /* The parent may be deleted or unavailable while the side question remains. */ }
+}
+
+async function resolveSideQuestionSettings(meta: SideQuestionMeta, entries: readonly SessionEntry[]) {
+  const parent = await readSideQuestionParentSettings(meta.parentSessionId);
+  const imageSelection = (parent ? parent.imageSelection : readSessionImageModelSelection(entries)) ?? null;
+  const status = getRelayImageGenerationStatus();
+  const imageAlias = imageSelection && status.models.some((model) => model.alias === imageSelection.alias)
+    ? imageSelection.alias : status.defaultAlias;
+  return {
+    approvalPolicy: parent ? parent.approvalPolicy ?? meta.approvalPolicy : "ask",
+    imageSelection,
+    imageAlias,
+  };
+}
 const COMMANDS_ALLOWED_DURING_SESSION_REPLACEMENT = new Set([
   "get_state",
   "get_prompt_selection",
@@ -383,6 +433,8 @@ export class AgentSessionWrapper {
   private readonly chatOnly: boolean;
   private readonly onAgentRunComplete?: AgentRunCompleteListener;
   private readonly suppressCompletionNotifications: boolean;
+  private sideQuestion?: SideQuestionMeta;
+  private loadedSideQuestionImageAlias?: string;
   private readonly clearToolFileChangeTracking: () => void;
   private unsubscribe: (() => void) | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -402,10 +454,11 @@ export class AgentSessionWrapper {
     this.chatOnly = options.chatOnly ?? false;
     this.onAgentRunComplete = options.onAgentRunComplete;
     this.suppressCompletionNotifications = options.suppressCompletionNotifications ?? false;
-    this.workModeState = readSessionWorkMode(
-      (inner.sessionManager?.getEntries?.() ?? []) as unknown as SessionEntry[],
-      this.promptSelection?.mode,
-    );
+    const entries = (inner.sessionManager?.getEntries?.() ?? []) as unknown as SessionEntry[];
+    this.sideQuestion = desktopRuntime() ? readSideQuestionMeta(entries, inner.sessionId) : undefined;
+    this.loadedSideQuestionImageAlias = options.loadedSideQuestionImageAlias;
+    const savedWorkMode = readSessionWorkMode(entries, this.promptSelection?.mode);
+    this.workModeState = this.sideQuestion ? { ...savedWorkMode, workMode: "auto", pendingWorkMode: null } : savedWorkMode;
     this.refreshRelayContextWindow();
     this.installExactSystemPromptContinuation();
     this.installPromptPresetProjection();
@@ -459,7 +512,7 @@ export class AgentSessionWrapper {
   }
 
   private subagentsBlocked(toolNames?: readonly string[]): boolean {
-    return this.chatOnly || this.suppressCompletionNotifications || this.workModeState.workMode === "plan"
+    return this.chatOnly || this.suppressCompletionNotifications || Boolean(this.sideQuestion) || this.workModeState.workMode === "plan"
       || getPresetFromToolNames(toolNames ?? this.inner.getActiveToolNames?.() ?? []) === "read-only";
   }
 
@@ -1084,6 +1137,34 @@ export class AgentSessionWrapper {
     }
   }
 
+  private async reloadResources(imageSelection?: SessionImageModelSelection | null) {
+    this.reloadingResources = true;
+    try {
+      return await withRelayImageGenerationSession(this.inner.sessionManager, async () => {
+        this.computerUseApprovalRun = undefined;
+        if (this.extensionUiAbortController.signal.aborted) this.extensionUiAbortController = new AbortController();
+        await this.waitForExtensionsBound();
+        const activeToolNames = [...(this.configuredToolNames ?? this.inner.getActiveToolNames())];
+        this.extensionStatuses.clear();
+        this.resetExtensionWidgetsForReload();
+        // Refresh the package settings before ResourceLoader resolves packages.
+        await this.inner.settingsManager.reload?.();
+        this.syncProjectTrust();
+        await this.inner.reload();
+        this.autoApprovedLaunches.clear();
+        this.setActiveToolSelection(activeToolNames, this.useDefaultPlanTools);
+        if (typeof this.inner.bindExtensions !== "function") {
+          this.inner.extensionRunner.setUIContext?.(this.createExtensionUiContext(), "rpc");
+        }
+        invalidateModelsCache();
+        return { success: true };
+      }, undefined, undefined, imageSelection);
+    } finally {
+      this.reloadingResources = false;
+      this.resetIdleTimer();
+    }
+  }
+
   /** Reject requests that would use a stale/unauthorized relay model. */
   private assertRelayModelAuthorized(provider: string, modelId: string): void {
     const relayGroups = readRelayGroups();
@@ -1171,7 +1252,11 @@ export class AgentSessionWrapper {
         if (message.customType === SUBAGENT_RESULTS_TYPE) return Boolean(this.subagentTask && runId === this.subagentTask.id);
         return true;
       });
-      const transformed = previousTransform ? await previousTransform(current, signal) : current;
+      const transformed = await projectSessionReferences(
+        previousTransform ? await previousTransform(current, signal) : current,
+        this.sessionId,
+        signal,
+      );
       signal?.throwIfAborted();
       const subagentTask = this.subagentTask;
       if (subagentTask?.hasUnreadResults) {
@@ -1367,6 +1452,7 @@ export class AgentSessionWrapper {
   private changeWorkMode(mode: unknown): SessionWorkMode {
     if (!isWorkMode(mode)) throw new Error("work mode must be auto, plan, or goal");
     if (this.suppressCompletionNotifications) throw new Error("A subagent cannot change its work mode");
+    if (this.sideQuestion) throw new Error("A side question uses Auto work mode");
     this.refreshUnstartedPromptSelection();
     if (!this.isRunning() && !this.activeQueueSubmissions && !this.hasQueuedUserMessages()) {
       return this.setWorkModeState(mode, null);
@@ -1412,13 +1498,13 @@ export class AgentSessionWrapper {
     return Boolean(this.inner.getSteeringMessages?.().length || this.inner.getFollowUpMessages?.().length);
   }
 
-  private async finalizeBranchedSession(manager: SessionManager, path: string, origin?: Omit<SessionForkOrigin, "sessionId">): Promise<string> {
+  private async finalizeBranchedSession(manager: SessionManager, path: string, origin?: Omit<SessionForkOrigin, "sessionId">, workMode = this.workModeState.workMode): Promise<string> {
     const sessionId = manager.getSessionId();
     if (origin) {
       manager.appendSessionInfo(formatSessionForkTitle(origin.titleBase, origin.number));
       manager.appendCustomEntry(SESSION_FORK_ORIGIN_TYPE, { ...origin, sessionId });
     }
-    if (!this.suppressCompletionNotifications) inheritSessionWorkMode(manager, this.workModeState.workMode);
+    if (!this.suppressCompletionNotifications) inheritSessionWorkMode(manager, workMode);
     if (manager.getSessionFile() !== path || !persistPreparedSession(manager)) {
       throw new Error("Forked session is missing its session file");
     }
@@ -1583,6 +1669,40 @@ export class AgentSessionWrapper {
       case "set_work_mode":
         return this.changeWorkMode(command.mode);
 
+      case "set_side_question_parent_approval": {
+        if (!desktopRuntime() || this.sideQuestion || !isComputerUseApprovalPolicy(command.policy)) {
+          throw new Error("Invalid parent approval setting");
+        }
+        const entries = this.inner.sessionManager.getEntries() as unknown as SessionEntry[];
+        if (readSideQuestionApproval(entries, this.sessionId) !== command.policy) {
+          this.inner.sessionManager.appendCustomEntry(SIDE_QUESTION_APPROVAL_TYPE, {
+            sessionId: this.sessionId, approvalPolicy: command.policy,
+          });
+        }
+        return null;
+      }
+
+      case "adopt_side_question": {
+        if (!desktopRuntime()) throw new Error("Side questions require the desktop app");
+        if (this.sideQuestion) return null;
+        if (this.isSessionRunningForReplacement()) throw new Error("Wait for the side answer to finish before sending a new message");
+        const manager = this.inner.sessionManager;
+        const parentPath = manager.getHeader()?.parentSession;
+        const parentSessionId = parentPath ? await resolveSessionIdByPath(parentPath) : undefined;
+        if (!parentSessionId || parentSessionId !== command.parentId || parentSessionId === this.sessionId) {
+          throw new Error("The saved side question has a different parent");
+        }
+        const approvalPolicy = "ask";
+        this.sideQuestion = { parentSessionId, approvalPolicy };
+        manager.appendCustomEntry(SESSION_SIDE_QUESTION_TYPE, { sessionId: this.sessionId, ...this.sideQuestion });
+        const localImage = readSessionImageModelSelection(manager.getEntries() as unknown as SessionEntry[]);
+        this.loadedSideQuestionImageAlias = localImage?.alias ?? getRelayImageGenerationStatus().defaultAlias;
+        this.setWorkModeState("auto", null);
+        this.applyActiveToolSelection();
+        invalidateSessionListCache();
+        return null;
+      }
+
       case "get_prompt_selection": {
         this.refreshUnstartedPromptSelection();
         return { selection: this.effectivePromptSelection() ?? null, baseSystemPrompt: this.getBaseSystemPromptForDisplay() };
@@ -1599,10 +1719,17 @@ export class AgentSessionWrapper {
           this.refreshUnstartedPromptSelection();
           const streamingBehavior = command.streamingBehavior as "steer" | "followUp" | undefined;
           const freshPrompt = !this.isRunning() && !streamingBehavior;
+          const inherited = freshPrompt && this.sideQuestion
+            ? await resolveSideQuestionSettings(this.sideQuestion, this.inner.sessionManager.getEntries() as unknown as SessionEntry[])
+            : undefined;
+          if (inherited && inherited.imageAlias !== this.loadedSideQuestionImageAlias) {
+            await this.reloadResources(inherited.imageSelection);
+            this.loadedSideQuestionImageAlias = inherited.imageAlias;
+          }
           const { workMode, pendingWorkMode } = this.workModeState;
           const nextWorkMode = freshPrompt ? pendingWorkMode ?? workMode : workMode;
           this.assertWorkModeAllowsPrompt(nextWorkMode, command.message);
-          const requestedApproval = command.computerUseApprovalPolicy;
+          const requestedApproval = this.sideQuestion ? inherited?.approvalPolicy : command.computerUseApprovalPolicy;
           if (requestedApproval !== undefined && !isComputerUseApprovalPolicy(requestedApproval)) {
             throw new Error("Invalid computer use approval policy");
           }
@@ -1629,7 +1756,7 @@ export class AgentSessionWrapper {
               throw new Error("请先撤回上一轮的排队消息，再发送应用新模式的消息。");
             }
           }
-          const requestedSubagentMode = command.subagentMode;
+          const requestedSubagentMode = this.sideQuestion ? "off" : command.subagentMode;
           if (requestedSubagentMode !== undefined && !isSubagentMode(requestedSubagentMode)) {
             throw new Error("subagentMode must be auto, off, or on");
           }
@@ -1907,7 +2034,12 @@ export class AgentSessionWrapper {
         });
       }
 
-      case "fork_branch": {
+      case "fork_branch":
+      case "fork_side_question": {
+        const sideQuestion = command.type === "fork_side_question";
+        if (sideQuestion && (!desktopRuntime() || this.sideQuestion)) {
+          throw new Error("Side question sessions require the desktop app");
+        }
         if (this.isSessionRunningForReplacement()) {
           throw new Error("Cannot fork while the session is running");
         }
@@ -1916,15 +2048,48 @@ export class AgentSessionWrapper {
         const currentSessionFile = this.inner.sessionFile;
         if (!sessionManager.isPersisted()) return { cancelled: true };
         if (!currentSessionFile) throw new Error("Persisted session is missing a session file");
-        if (!sessionManager.getEntry(entryId)) throw new Error("Invalid entry ID for forking");
+        const entry = sessionManager.getEntry(entryId);
+        if (!entry) throw new Error("Invalid entry ID for forking");
+        const title = sideQuestion && typeof command.title === "string" ? sideQuestionTitle(command.title) : undefined;
+        if (sideQuestion && (!title || entry.type !== "message" || entry.message.role !== "assistant")) {
+          throw new Error("A side question requires a question and its source reply");
+        }
+        let sideModel: { provider: string; modelId: string } | undefined;
+        if (sideQuestion && command.model != null) {
+          const model = command.model as { provider?: unknown; modelId?: unknown };
+          if (typeof model.provider !== "string" || typeof model.modelId !== "string") throw new Error("Invalid side chat model");
+          this.assertRelayModelAuthorized(model.provider, model.modelId);
+          if (!this.inner.modelRuntime.getModel(model.provider, model.modelId)) throw new Error("Side chat model is not available");
+          sideModel = { provider: model.provider, modelId: model.modelId };
+        }
 
         const sessionDir = sessionManager.getSessionDir();
         const sourceManager = SessionManager.open(currentSessionFile, sessionDir);
-        const origin = await prepareSessionForkOrigin(sourceManager);
+        const origin = sideQuestion ? undefined : await prepareSessionForkOrigin(sourceManager);
         const forkedPath = sourceManager.createBranchedSession(entryId);
         if (!forkedPath) throw new Error("Failed to create forked session");
+        if (title) {
+          sourceManager.appendSessionInfo(title);
+          const settings = sessionManager.getEntries() as unknown as SessionEntry[];
+          const savedApprovalPolicy = readSideQuestionApproval(settings, this.sessionId);
+          const approvalPolicy = isComputerUseApprovalPolicy(command.computerUseApprovalPolicy)
+            ? command.computerUseApprovalPolicy : savedApprovalPolicy ?? "ask";
+          if (approvalPolicy !== savedApprovalPolicy) this.inner.sessionManager.appendCustomEntry(SIDE_QUESTION_APPROVAL_TYPE, {
+            sessionId: this.sessionId, approvalPolicy,
+          });
+          sourceManager.appendCustomEntry(SESSION_SIDE_QUESTION_TYPE, {
+            sessionId: sourceManager.getSessionId(),
+            parentSessionId: this.sessionId,
+            approvalPolicy,
+          });
+          const imageSelection = readSessionImageModelSelection(settings);
+          if (imageSelection) appendSessionImageModelSelection(sourceManager, imageSelection);
+          if (sideModel) sourceManager.appendModelChange(sideModel.provider, sideModel.modelId);
+          else if (this.inner.model) sourceManager.appendModelChange(this.inner.model.provider, this.inner.model.id);
+        }
 
-        const newSessionId = await this.finalizeBranchedSession(sourceManager, forkedPath, origin);
+        const newSessionId = await this.finalizeBranchedSession(sourceManager, forkedPath, origin,
+          sideQuestion ? "auto" : this.workModeState.workMode);
         cacheSessionPath(newSessionId, forkedPath);
         invalidateSessionListCache();
         return { cancelled: false, newSessionId };
@@ -2089,33 +2254,12 @@ export class AgentSessionWrapper {
         if (this.isSessionRunningForReplacement() || this.activeMutatingCommands > 1 || this.hasQueuedUserMessages()) {
           throw new Error("请等当前任务和排队消息处理完毕后再重新加载会话。");
         }
-        this.reloadingResources = true;
-        try {
-          return await withRelayImageGenerationSession(this.inner.sessionManager, async () => {
-            this.computerUseApprovalRun = undefined;
-            if (this.extensionUiAbortController.signal.aborted) {
-              this.extensionUiAbortController = new AbortController();
-            }
-            await this.waitForExtensionsBound();
-            const activeToolNames = [...(this.configuredToolNames ?? this.inner.getActiveToolNames())];
-            this.extensionStatuses.clear();
-            this.resetExtensionWidgetsForReload();
-            // Refresh the package settings before ResourceLoader resolves packages.
-            await this.inner.settingsManager.reload?.();
-            this.syncProjectTrust();
-            await this.inner.reload();
-            this.autoApprovedLaunches.clear();
-            this.setActiveToolSelection(activeToolNames, this.useDefaultPlanTools);
-            if (typeof this.inner.bindExtensions !== "function") {
-              this.inner.extensionRunner.setUIContext?.(this.createExtensionUiContext(), "rpc");
-            }
-            invalidateModelsCache();
-            return { success: true };
-          });
-        } finally {
-          this.reloadingResources = false;
-          this.resetIdleTimer();
-        }
+        const inherited = this.sideQuestion
+          ? await resolveSideQuestionSettings(this.sideQuestion, this.inner.sessionManager.getEntries() as unknown as SessionEntry[])
+          : undefined;
+        const result = await this.reloadResources(inherited?.imageSelection);
+        this.loadedSideQuestionImageAlias = inherited?.imageAlias;
+        return result;
       }
 
       case "abort_compaction": {
@@ -3261,6 +3405,7 @@ export async function startRpcSession(
   cwd: string | undefined,
   options: RpcSessionStartOptions = {},
 ): Promise<{ session: AgentSessionWrapper; realSessionId: string }> {
+  if (sessionFile && desktopProjectSessionBlocked(sessionId)) throw new Error("Restore this chat before continuing it");
   const { initialModel, allowInitialModelFallback, thinkingLevel } = options;
   const requestedToolNames = options.toolNames === undefined
     ? undefined
@@ -3279,7 +3424,7 @@ export async function startRpcSession(
     sessionManager = SessionManager.open(sessionFile, undefined);
   } else {
     if (!cwd) throw new Error("cwd is required for a new session");
-    sessionManager = SessionManager.create(cwd, undefined);
+    sessionManager = SessionManager.create(cwd, createSessionStorageDirectory(cwd));
   }
   const sessionCwd = sessionManager.getCwd();
   const projectId = sessionFile ? sessionProjectId(sessionManager.getSessionId()) : options.projectId;
@@ -3307,8 +3452,12 @@ export async function startRpcSession(
     subagentResources?.loadExtensions || subagentResources?.loadSkills,
   );
   const chatOnly = selectedToolNames?.length === 0 && !subagentLoadsResources;
+  const savedEntries = sessionManager.getEntries() as unknown as SessionEntry[];
+  const sideQuestion = desktopRuntime() ? readSideQuestionMeta(savedEntries, sessionManager.getSessionId()) : undefined;
   const finishStartingSession = trackStartingSession(sessionCwd);
-  const starting = withRelayImageGenerationSession(sessionManager, async () => {
+  const starting = Promise.resolve().then(async () => {
+  const inherited = sideQuestion ? await resolveSideQuestionSettings(sideQuestion, savedEntries) : undefined;
+  return withRelayImageGenerationSession(sessionManager, async () => {
     // Some extensions access the SDK's global theme even outside the terminal UI.
     if (!chatOnly) initTheme();
     const agentDir = getAgentDir();
@@ -3453,7 +3602,7 @@ export async function startRpcSession(
       ...(!chatOnly && !subagentResources ? {
         customTools: [AgentSessionWrapper.userQuestionTool(() => registry.get(sessionManager.getSessionId()))],
       } : {}),
-      ...(subagentResources ? { excludeTools: [...SUBAGENT_CONTROL_TOOL_NAMES] } : {}),
+      ...(subagentResources || sideQuestion ? { excludeTools: [...SUBAGENT_CONTROL_TOOL_NAMES] } : {}),
     });
     const effectiveThinking = startupThinking && inner.model
       ? resolveThinkingLevelOption(startupThinking, getSupportedThinkingLevels(inner.model))
@@ -3493,6 +3642,7 @@ export async function startRpcSession(
         });
       },
       suppressCompletionNotifications: Boolean(subagentResources),
+      loadedSideQuestionImageAlias: inherited?.imageAlias,
     });
     if (!subagentResources && !chatOnly) {
       wrapper.setActiveToolSelection(selectedToolNames ?? inner.getActiveToolNames(), selectedToolNames === undefined);
@@ -3509,6 +3659,7 @@ export async function startRpcSession(
     registerRpcWrapper(wrapper);
 
     return { session: wrapper, realSessionId };
+  }, undefined, undefined, inherited?.imageSelection);
   }).finally(() => {
     locks.delete(sessionId);
     finishStartingSession();

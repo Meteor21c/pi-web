@@ -136,7 +136,9 @@ test("does not expose disk-backed actions for transient sessions", () => {
 });
 
 test("hides subagent rows and aggregates their state into the main session row", () => {
-  assert.match(source, /const sessionFamilies = listSessionFamilies\(filteredSessions\)/);
+  assert.match(source, /const sessionFamilies = listSessionFamilies\(topLevelSessions\)/);
+  assert.match(source, /filteredSessions\.filter\(\(session\) => !sideGroups\.nestedIds\.has\(session\.id\)\)/);
+  assert.match(source, /const familySessions = \[family\.root, \.\.\.family\.subagents/);
   assert.match(source, /familySessions\.some\(\(session\) => session\.id === selectedSessionId\)/);
   assert.match(source, /familySessions\.some\(\(session\) => runningSessionIds\.has\(session\.id\)\)/);
   assert.doesNotMatch(source, /function SessionTreeItem/);

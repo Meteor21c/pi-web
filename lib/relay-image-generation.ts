@@ -6,7 +6,7 @@ import { writePrivateFileAtomicSync } from "./atomic-file";
 import { getRelayBaseUrl } from "./relay-config";
 import { readRelayGroups, type RelayGroupMetadata } from "./relay-group-store";
 import { readStoredApiKey } from "./provider-credential-store";
-import { readSessionImageModelSelection } from "./session-image-model-selection";
+import { readSessionImageModelSelection, type SessionImageModelSelection } from "./session-image-model-selection";
 import type { SessionEntry } from "./types";
 
 export const RELAY_IMAGE_PLUGIN_PACKAGE = "@amaster.ai/pi-image-gen";
@@ -280,6 +280,7 @@ export async function withRelayImageGenerationSession<T>(
   operation: () => Promise<T>,
   groups: readonly RelayGroupMetadata[] = readRelayGroups(),
   agentDir = getAgentDir(),
+  selectionOverride?: SessionImageModelSelection | null,
 ): Promise<T> {
   const waitFor = sessionLoadTail;
   let release!: () => void;
@@ -295,7 +296,7 @@ export async function withRelayImageGenerationSession<T>(
     // extension-load window.
     const getEntries = (sessionManager as { getEntries?: () => unknown }).getEntries;
     const localEntries = typeof getEntries === "function" ? getEntries.call(sessionManager) : [];
-    const local = readSessionImageModelSelection(localEntries as SessionEntry[]);
+    const local = selectionOverride === undefined ? readSessionImageModelSelection(localEntries as SessionEntry[]) : selectionOverride;
     const availableAliases = new Set(imageModels(groups).map((model) => model.alias));
     const effectiveAlias = local && availableAliases.has(local.alias) ? local.alias : globalAlias;
     if (effectiveAlias) process.env[ACTIVE_MODEL_ENV] = effectiveAlias;

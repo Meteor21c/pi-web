@@ -5,4 +5,7 @@ const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("piDesktop", {
   selectDirectory: () => ipcRenderer.invoke("magent:select-directory"),
+  getSessionStorage: () => ipcRenderer.invoke("magent:session-storage"),
+  chooseSessionStorage: () => ipcRenderer.invoke("magent:choose-session-storage"),
+  cancelSessionStorage: () => ipcRenderer.invoke("magent:cancel-session-storage"),
 });

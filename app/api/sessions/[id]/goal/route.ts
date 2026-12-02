@@ -1,9 +1,12 @@
 import { existsSync } from "node:fs";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { NextResponse } from "next/server";
 import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security";
 import { getRpcSession } from "@/lib/rpc-manager";
 import { invalidateSessionListCache, resolveSessionPath } from "@/lib/session-reader";
 import { parseSessionGoalUpdate, readSessionGoal, SessionGoalError, updateSessionGoal } from "@/lib/session-goal";
+import { desktopProjectLifecycleEnabled, desktopProjectSessionBlocked } from "@/lib/project-store";
+import { readSideQuestionMeta } from "@/lib/session-side-question";
 
 interface RouteContext {
   params: Promise<{ id: string }>;
@@ -48,7 +51,12 @@ export async function PUT(req: Request, { params }: RouteContext) {
   try {
     const update = parseSessionGoalUpdate(await req.json().catch(() => null));
     const session = await locateSession(id);
+    if (desktopProjectSessionBlocked(id)) return json({ error: "Restore this chat before editing it" }, 409);
     if (!session) return json({ error: "Session not found" }, 404);
+    if (desktopProjectLifecycleEnabled() && readSideQuestionMeta((getRpcSession(id)?.inner.sessionManager
+      ?? SessionManager.open(session.path)).getEntries() as never, id)) {
+      return json({ error: "Side chats do not support Goal mode" }, 409);
+    }
     const { goal, conflict } = await updateSessionGoal(session.path, update, session.persist);
     if (conflict) {
       return json({ error: "Session goal has changed", code: "goal_conflict", goal }, 409);

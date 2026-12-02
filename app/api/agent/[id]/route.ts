@@ -4,6 +4,7 @@ import { startRpcSession, getRpcSession, setRpcSessionTools } from "@/lib/rpc-ma
 import { rebrandMeteorAgentState } from "@/lib/meteoragent-brand";
 import { isWorkMode } from "@/lib/prompt-presets";
 import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security";
+import { desktopProjectSessionBlocked } from "@/lib/project-store";
 
 // POST /api/agent/[id] - Send a command to an existing session
 export async function POST(
@@ -17,7 +18,10 @@ export async function POST(
   try {
     const body = await req.json() as { type: string; [key: string]: unknown };
     commandType = typeof body.type === "string" ? body.type : undefined;
+    const archived = () => NextResponse.json({ error: "Restore this chat before continuing it", accepted: false, code: "prompt_rejected" }, { status: 409 });
+    if (desktopProjectSessionBlocked(id)) return archived();
     if (commandType === "set_work_mode" || commandType === "reload" || commandType === "extension_ui_response" || commandType === "extension_ui_input"
+      || commandType === "set_side_question_parent_approval" || commandType === "fork_side_question" || commandType === "adopt_side_question"
       || body.computerUseApprovalPolicy !== undefined) {
       if (!isApiRequestAllowed(req)) return NextResponse.json({ error: "Untrusted API request" }, { status: 403 });
       if (!hasJsonContentType(req)) return NextResponse.json({ error: "Content-Type must be application/json" }, { status: 415 });
@@ -36,6 +40,7 @@ export async function POST(
     const existing = getRpcSession(id);
     if (body.type === "set_tools") {
       const filePath = existing?.sessionFile || await resolveSessionPath(id) || undefined;
+      if (desktopProjectSessionBlocked(id)) return archived();
       if (!existing?.isAlive() && !filePath) {
         return NextResponse.json({ error: "Session not found" }, { status: 404 });
       }
@@ -55,6 +60,7 @@ export async function POST(
     }
 
     const filePath = await resolveSessionPath(id);
+    if (desktopProjectSessionBlocked(id)) return archived();
     if (!filePath) {
       return NextResponse.json({
         error: "Session not found",

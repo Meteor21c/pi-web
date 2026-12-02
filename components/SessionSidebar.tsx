@@ -4,22 +4,26 @@ import Image from "next/image";
 import { useEffect, useLayoutEffect, useState, useCallback, useMemo, useRef, type CSSProperties, type ReactNode } from "react";
 import type { SessionInfo } from "@/lib/types";
 import { listSessionFamilies } from "@/lib/session-family";
+import { groupSideQuestions } from "@/lib/session-side-question";
+import { SideQuestionChildren, SIDE_QUESTION_HEADING_HEIGHT, SIDE_QUESTION_ROW_HEIGHT } from "./SideQuestionChildren";
 import { loadExplorerOpen, saveExplorerOpen } from "@/lib/file-explorer-state";
 import { dispatchSessionRowContextMenu } from "@/lib/session-row-context-menu";
 import { skillExpansionToCommand } from "@/lib/slash-display";
 import { getProjectActivity, getRecentProjects, sessionsForProject } from "@/lib/project-groups";
-import { availableProjectDirectory, type NamedProject, type ProjectSnapshot } from "@/lib/projects";
+import { availableProjectDirectory, type NamedProject, type ProjectLifecycleAction, type ProjectLifecycleResult, type ProjectSnapshot } from "@/lib/projects";
 import { workspaceKeyOf } from "@/lib/workspace-memory";
 import { formatRelativeTime } from "@/lib/i18n/format";
 import { useI18n } from "@/hooks/useI18n";
 import { DirectoryPicker } from "./DirectoryPicker";
 import { FileExplorer, type FileExplorerHandle } from "./FileExplorer";
 import { ProjectEditor, ProjectMoveDialog, ProjectNavigation } from "./ProjectNavigation";
+import { DesktopArchive, DesktopSessionMenu, EllipsisIcon, ProjectDeleteDialog, storedSessionTitle, type SessionMenuTarget } from "./DesktopProjectLifecycle";
 import { SessionSearch } from "./SessionSearch";
 
 // Fixed row height for the session list. SessionItem renders at exactly this
 // height, so the list can be windowed (only the visible slice is mounted).
 const SESSION_LIST_ITEM_HEIGHT = 54;
+const NO_LEGACY_SIDE_QUESTIONS: ReadonlySet<string> = new Set();
 
 export function getSessionListIndices(count: number, scrollTop: number, viewportHeight: number, focusedIndex = -1): number[] {
   const overscan = 8;
@@ -31,14 +35,6 @@ export function getSessionListIndices(count: number, scrollTop: number, viewport
   if (focusedIndex >= 0 && focusedIndex < start) indices.unshift(focusedIndex);
   if (focusedIndex >= end && focusedIndex < count) indices.push(focusedIndex);
   return indices;
-}
-
-declare global {
-  interface Window {
-    piDesktop?: {
-      selectDirectory: () => Promise<string | null>;
-    };
-  }
 }
 
 function ToolbarIconButton({
@@ -110,6 +106,10 @@ interface Props {
   onProjectScopeChange: (projectId: string | null | undefined, cwd: string | null) => void;
   onNewManagedSession: (projectId: string | null, cwd: string | null) => void;
   onProjectSnapshotChange: (snapshot: ProjectSnapshot) => void;
+  desktopSideQuestions?: boolean;
+  legacySideQuestionIds?: ReadonlySet<string>;
+  activeSideQuestionId?: string;
+  onOpenSideQuestion?: (id: string) => void;
   initialSessionId?: string | null;
   skipInitialProjectSelection?: boolean;
   onInitialRestoreDone?: () => void;
@@ -381,10 +381,17 @@ function MeteorAgentTitle() {
   );
 }
 
-export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSession, initialSessionId, skipInitialProjectSelection, onInitialRestoreDone, refreshKey, onSessionDeleted, selectedCwd: selectedCwdProp, onCwdChange, onOpenFile, onOpenTerminal, explorerRefreshKey, onExplorerRefresh, onAtMention, onAtMentions, onBackgroundTaskDone, onRunningSessionIdsChange, onSessionsChange, projectSnapshot, projectsReady = true, activeProjectId, onProjectScopeChange, onNewManagedSession, onProjectSnapshotChange }: Props) {
+export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSession, initialSessionId, skipInitialProjectSelection, onInitialRestoreDone, refreshKey, onSessionDeleted, selectedCwd: selectedCwdProp, onCwdChange, onOpenFile, onOpenTerminal, explorerRefreshKey, onExplorerRefresh, onAtMention, onAtMentions, onBackgroundTaskDone, onRunningSessionIdsChange, onSessionsChange, projectSnapshot, projectsReady = true, activeProjectId, onProjectScopeChange, onNewManagedSession, onProjectSnapshotChange, desktopSideQuestions, legacySideQuestionIds = NO_LEGACY_SIDE_QUESTIONS, activeSideQuestionId, onOpenSideQuestion }: Props) {
   const { t } = useI18n();
   const [allSessions, setAllSessions] = useState<SessionInfo[]>([]);
+  const [expandedSideGroups, setExpandedSideGroups] = useState<ReadonlyMap<string, boolean>>(() => new Map());
   const [projectEditor, setProjectEditor] = useState<NamedProject | null | undefined>(undefined);
+  const [archiveOpen, setArchiveOpen] = useState(false);
+  const [lifecycleMenu, setLifecycleMenu] = useState<SessionMenuTarget | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{ project: boolean; id: string; name: string } | null>(null);
+  const [lifecycleBusy, setLifecycleBusy] = useState(false);
+  const [lifecycleNotice, setLifecycleNotice] = useState<{ text: string; error?: boolean } | null>(null);
+  const lifecyclePending = useRef(false);
   const [movingSessionIds, setMovingSessionIds] = useState<string[] | null>(null);
   const [organizing, setOrganizing] = useState(false);
   const [batchSelection, setBatchSelection] = useState<Set<string>>(() => new Set());
@@ -396,7 +403,12 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
     const id = s.relation?.kind === "subagent" ? s.relation.parentSessionId : s.id;
     return Object.hasOwn(assignments, id) ? assignments[id] : s.projectId;
   }, [projectSnapshot.assignments]);
-  const legacySessions = useMemo(() => allSessions.filter((session) => projectOfSession(session) === undefined), [allSessions, projectOfSession]);
+  const archivedSessions = projectSnapshot.archivedSessions;
+  const desktopLifecycle = archivedSessions !== undefined;
+  const activeSessions = useMemo(() => archivedSessions ? allSessions.filter((session) => !Object.hasOwn(archivedSessions, session.id)) : allSessions, [allSessions, archivedSessions]);
+  const legacySessions = useMemo(() => activeSessions.filter((session) => projectOfSession(session) === undefined), [activeSessions, projectOfSession]);
+  const selectedArchived = Boolean(selectedSessionId && archivedSessions?.[selectedSessionId]);
+  useEffect(() => { if (selectedArchived) setArchiveOpen(true); }, [selectedArchived]);
   const showLegacyDirectoryPicker = legacyScope && (Boolean(selectedCwdProp) || (projectsReady && legacySessions.length > 0));
   const [sessionListVersion, setSessionListVersion] = useState<number | null>(null);
   const sessionListVersionRef = useRef<number | null>(null);
@@ -1034,7 +1046,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
   );
   const managedActivity = useMemo(() => {
     const counts = new Map<string | null, { running: number; unread: number }>();
-    for (const session of allSessions) {
+    for (const session of activeSessions) {
       const id = projectOfSession(session);
       if (id === undefined) continue;
       const count = counts.get(id) ?? { running: 0, unread: 0 };
@@ -1043,12 +1055,65 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
       counts.set(id, count);
     }
     return counts;
-  }, [allSessions, projectOfSession, runningSessionIds, unreadSessionIds]);
+  }, [activeSessions, projectOfSession, runningSessionIds, unreadSessionIds]);
 
   const selectProjectScope = (id: string | null) => {
+    setArchiveOpen(false);
+    if (selectedArchived) {
+      const project = projectSnapshot.projects.find((entry) => entry.id === id);
+      onNewManagedSession(id, project ? availableProjectDirectory(project) : null);
+      return;
+    }
     if (id === activeProjectId) return;
     const project = projectSnapshot.projects.find((project) => project.id === id);
     onProjectScopeChange(id, project ? availableProjectDirectory(project) : null);
+  };
+
+  const openLifecycleMenu = useCallback((session: SessionInfo, x: number, y: number) => {
+    setLifecycleMenu({ session, x, y });
+  }, []);
+  const closeLifecycleMenu = useCallback(() => setLifecycleMenu(null), []);
+
+  const commitLifecycle = async (action: ProjectLifecycleAction, id: string) => {
+    if (lifecyclePending.current) return;
+    lifecyclePending.current = true;
+    setLifecycleBusy(true);
+    setLifecycleNotice(null);
+    try {
+      const response = await fetch("/api/projects/lifecycle", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action, id }),
+      });
+      const snapshot = await response.json() as ProjectLifecycleResult & { error?: string };
+      if (!response.ok || !Array.isArray(snapshot.projects) || !snapshot.assignments) {
+        throw new Error(snapshot.error || t("projects.lifecycleFailed"));
+      }
+      onProjectSnapshotChange(snapshot);
+      setDeleteTarget(null);
+      setProjectEditor(undefined);
+      const deleted = snapshot.deletedSessionIds ?? [];
+      for (const deletedId of deleted) onSessionDeleted?.(deletedId);
+      if (deleted.length) {
+        const deletedSet = new Set(deleted);
+        setAllSessions((sessions) => sessions.filter((session) => !deletedSet.has(session.id)));
+        void loadSessions(false, true);
+      }
+      if (action === "delete-project" && id === activeProjectId) onNewManagedSession(null, null);
+      if (action === "archive-project" || action === "archive-session") setArchiveOpen(true);
+      if (action === "archive-project" && id === activeProjectId && !selectedSessionId) onNewManagedSession(null, null);
+      if (action === "restore-project" || action === "restore-session") {
+        const restoredId = snapshot.restoredProjectId ?? snapshot.assignments[id] ?? null;
+        const restored = snapshot.projects.find((project) => project.id === restoredId);
+        setArchiveOpen(false);
+        if (action === "restore-project" || id !== selectedSessionId) {
+          onProjectScopeChange(restoredId, restored ? availableProjectDirectory(restored) : null);
+        }
+      }
+    } catch (cause) {
+      setLifecycleNotice({ text: cause instanceof Error ? cause.message : t("projects.lifecycleFailed"), error: true });
+    } finally {
+      lifecyclePending.current = false;
+      setLifecycleBusy(false);
+    }
   };
 
   // Any activity in a project other than the one currently selected — shown as
@@ -1063,7 +1128,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
 
   const filteredSessions = legacyScope
     ? selectedProject ? sessionsForProject(legacySessions, selectedProject.key) : legacySessions
-    : allSessions.filter((session) => projectOfSession(session) === activeProjectId);
+    : activeSessions.filter((session) => projectOfSession(session) === activeProjectId);
   const showWorktreeSwitcher = Boolean(
     legacyScope && worktreeState?.isGit
     && worktreeState.isTopLevel
@@ -1093,10 +1158,23 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
         }
       : null);
 
-  const sessionFamilies = listSessionFamilies(filteredSessions);
+  const sideGroups = desktopSideQuestions ? groupSideQuestions(filteredSessions, legacySideQuestionIds) : null;
+  const topLevelSessions = sideGroups
+    ? filteredSessions.filter((session) => !sideGroups.nestedIds.has(session.id))
+    : filteredSessions;
+  const sessionFamilies = listSessionFamilies(topLevelSessions);
+  let totalSessionRowsHeight = 0;
+  const sessionRows = sessionFamilies.map((family) => {
+    const top = totalSessionRowsHeight;
+    const questions = organizing ? [] : sideGroups?.children.get(family.root.id) ?? [];
+    const expanded = expandedSideGroups.get(family.root.id) ?? questions.some((item) => item.id === activeSideQuestionId);
+    totalSessionRowsHeight += SESSION_LIST_ITEM_HEIGHT + (questions.length > 0 ? SIDE_QUESTION_HEADING_HEIGHT : 0)
+      + (expanded ? questions.length * SIDE_QUESTION_ROW_HEIGHT : 0);
+    return { family, top, bottom: totalSessionRowsHeight, questions, expanded };
+  });
   const newSessionDirectory = managedProject ? managedWorktreeCwd ?? availableProjectDirectory(managedProject) : legacyScope ? selectedCwd : null;
   const selectedFamilyIds = sessionFamilies.filter((family) => batchSelection.has(family.root.id)
-    && !family.root.transient && ![family.root, ...family.subagents].some((session) => runningSessionIds.has(session.id)))
+    && !family.root.transient && ![family.root, ...family.subagents, ...(sideGroups?.children.get(family.root.id) ?? [])].some((session) => runningSessionIds.has(session.id)))
     .map((family) => family.root.id);
 
   const toggleBatchSession = (id: string) => {
@@ -1113,7 +1191,10 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
     setBatchSelection(new Set());
   }, [activeProjectId, selectedProject?.key]);
 
-  const virtualIndices = getSessionListIndices(
+  const virtualIndices = sideGroups?.nestedIds.size ? sessionRows.flatMap(({ family, top, bottom }, index) =>
+    bottom >= listScrollTop - 8 * SESSION_LIST_ITEM_HEIGHT
+      && top <= listScrollTop + (listViewportH || 600) + 8 * SESSION_LIST_ITEM_HEIGHT
+      || family.root.id === focusedSessionId ? [index] : []) : getSessionListIndices(
     sessionFamilies.length,
     listScrollTop,
     listViewportH,
@@ -1122,11 +1203,29 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
 
   return (
     <div className="session-sidebar-shell" style={{ display: "flex", flexDirection: "column", height: "100%", overflow: "hidden" }}>
+      {lifecycleMenu && <DesktopSessionMenu target={lifecycleMenu} archived={Boolean(archivedSessions?.[lifecycleMenu.session.id])} running={lifecycleBusy || runningSessionIds.has(lifecycleMenu.session.id)} onClose={closeLifecycleMenu} onAction={(action) => {
+        const session = lifecycleMenu.session;
+        closeLifecycleMenu();
+        if (action === "delete-session") {
+          setLifecycleNotice(null);
+          setDeleteTarget({ project: false, id: session.id, name: storedSessionTitle(session) });
+        } else void commitLifecycle(action, session.id);
+      }} onCopy={() => {
+        const link = new URL("/", window.location.origin);
+        link.searchParams.set("session", lifecycleMenu.session.id);
+        closeLifecycleMenu();
+        void navigator.clipboard.writeText(link.href).then(() => setLifecycleNotice({ text: t("projects.chatLinkCopied") }), () => setLifecycleNotice({ text: t("projects.copyChatLinkFailed"), error: true }));
+      }} />}
+      {deleteTarget && <ProjectDeleteDialog project={deleteTarget.project} name={deleteTarget.name} busy={lifecycleBusy} error={lifecycleNotice?.error ? lifecycleNotice.text : null}
+        onClose={() => { if (!lifecycleBusy) { setDeleteTarget(null); setLifecycleNotice(null); } }}
+        onConfirm={() => void commitLifecycle(deleteTarget.project ? "delete-project" : "delete-session", deleteTarget.id)} />}
       {projectEditor !== undefined && (
         <ProjectEditor
           project={projectEditor}
           initialPath={selectedCwd ?? undefined}
           onClose={() => setProjectEditor(undefined)}
+          onArchive={desktopLifecycle ? (project) => { setProjectEditor(undefined); void commitLifecycle("archive-project", project.id); } : undefined}
+          onDelete={desktopLifecycle ? (project) => { setProjectEditor(undefined); setLifecycleNotice(null); setDeleteTarget({ project: true, id: project.id, name: project.name }); } : undefined}
           onSaved={(snapshot, created) => {
             onProjectSnapshotChange(snapshot);
             setProjectEditor(undefined);
@@ -1240,12 +1339,13 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
 
         <ProjectNavigation
           projects={projectSnapshot.projects}
-          activeId={activeProjectId}
+          activeId={archiveOpen ? undefined : activeProjectId}
           activity={(id) => showProjectActivity(managedActivity.get(id), t)}
           onSelect={selectProjectScope}
           onNewProject={() => setProjectEditor(null)}
           onEditProject={setProjectEditor}
           onNewChat={() => onNewManagedSession(null, null)}
+          archive={desktopLifecycle ? { selected: archiveOpen, onSelect: () => { setSessionSearchOpen(false); setArchiveOpen((open) => !open); setLifecycleNotice(null); } } : undefined}
         />
 
         {/* CWD picker */}
@@ -1874,7 +1974,12 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
       </div>
 
       {/* Session list */}
-      {!sessionSearchActive && (!legacyScope || sessionFamilies.length > 0) && (
+      {lifecycleNotice && !deleteTarget && <div className="flex items-center gap-1 px-3 py-1 text-xs">
+        <span className={lifecycleNotice.error ? "text-red-500" : "text-text-muted"} role={lifecycleNotice.error ? "alert" : "status"}>{lifecycleNotice.text}</span>
+        <button type="button" className="ml-auto rounded px-1 text-text-muted hover:bg-bg-hover" aria-label={t("i18n.close")} onClick={() => setLifecycleNotice(null)}>×</button>
+      </div>}
+      {archiveOpen && desktopLifecycle && !sessionSearchActive && <DesktopArchive snapshot={projectSnapshot} sessions={allSessions} selectedId={selectedSessionId} onSelect={handleSelectSessionFromList} onMenu={setLifecycleMenu} onRestoreProject={(project) => void commitLifecycle("restore-project", project.id)} />}
+      {!archiveOpen && !sessionSearchActive && (!legacyScope || sessionFamilies.length > 0) && (
         <div className="flex min-h-7 shrink-0 items-center gap-1 px-3 text-[11px] text-text-muted">
           <span className="min-w-0 flex-1 truncate font-medium" title={managedProject?.name}>{managedProject?.name ?? (activeProjectId === null ? t("projects.standalone") : null)}</span>
           {sessionFamilies.length > 0 && (organizing ? (
@@ -1888,6 +1993,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
         </div>
       )}
       <SessionSearch open={sessionSearchOpen} query={sessionSearchQuery} refreshKey={sessionListVersion} selectedSessionId={selectedSessionId} onSelectSession={handleSelectSessionFromList}>
+      {!archiveOpen && (
       <div
         ref={listScrollRef}
         onScroll={handleListScroll}
@@ -1913,12 +2019,12 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
           <div
             style={{
               position: "relative",
-              height: sessionFamilies.length * SESSION_LIST_ITEM_HEIGHT,
+              height: totalSessionRowsHeight,
             }}
           >
             {virtualIndices.map((index) => {
-              const family = sessionFamilies[index];
-              const familySessions = [family.root, ...family.subagents];
+              const { family, top, questions, expanded } = sessionRows[index];
+              const familySessions = [family.root, ...family.subagents, ...(sideGroups?.children.get(family.root.id) ?? [])];
               const familyRunning = familySessions.some((session) => runningSessionIds.has(session.id));
               const canMove = !family.root.transient && !familyRunning;
               const displaySession = family.latestModified === family.root.modified
@@ -1930,7 +2036,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
                   key={family.root.id}
                   onFocus={() => setFocusedSessionId(family.root.id)}
                   onBlur={() => setFocusedSessionId(null)}
-                  style={{ position: "absolute", top: index * SESSION_LIST_ITEM_HEIGHT, left: 0, right: 0 }}
+                  style={{ position: "absolute", top, left: 0, right: 0 }}
                 >
                   {organizing && (
                     <label className="absolute inset-y-0 left-3 z-10 flex items-center">
@@ -1948,18 +2054,31 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
                     }}
                     organizing={organizing}
                     onMove={canMove ? () => setMovingSessionIds([family.root.id]) : undefined}
+                    onDesktopMenu={desktopLifecycle ? openLifecycleMenu : undefined}
                     onRenamed={loadSessions}
                     onDeleted={(id) => {
                       onSessionDeleted?.(id);
                       loadSessions();
                     }}
                   />
+                  {questions.length > 0 && onOpenSideQuestion && <SideQuestionChildren
+                    parentId={family.root.id}
+                    sessions={questions}
+                    expanded={expanded}
+                    activeId={activeSideQuestionId}
+                    runningSessionIds={runningSessionIds}
+                    legacyIds={legacySideQuestionIds}
+                    onExpand={() => setExpandedSideGroups((current) => new Map(current).set(family.root.id, !expanded))}
+                    onOpen={onOpenSideQuestion}
+                    onMenu={desktopLifecycle ? openLifecycleMenu : undefined}
+                  />}
                 </div>
               );
             })}
           </div>
         )}
       </div>
+      )}
       </SessionSearch>
 
       {/* File Explorer section */}
@@ -2256,6 +2375,7 @@ function SessionItem({
   onDeleted,
   organizing = false,
   onMove,
+  onDesktopMenu,
   depth = 0,
   hasChildren = false,
   collapsed = false,
@@ -2270,6 +2390,7 @@ function SessionItem({
   onDeleted?: (id: string) => void;
   organizing?: boolean;
   onMove?: () => void;
+  onDesktopMenu?: (session: SessionInfo, x: number, y: number) => void;
   depth?: number;
   hasChildren?: boolean;
   collapsed?: boolean;
@@ -2358,6 +2479,12 @@ function SessionItem({
 
   const handleContextMenu = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
     if (organizing) return;
+    if (onDesktopMenu && !session.transient) {
+      e.preventDefault();
+      e.stopPropagation();
+      onDesktopMenu(session, e.clientX, e.clientY);
+      return;
+    }
     const handled = dispatchSessionRowContextMenu({
       id: session.id,
       path: session.path,
@@ -2370,7 +2497,7 @@ function SessionItem({
     if (!handled) return;
     e.preventDefault();
     e.stopPropagation();
-  }, [onRenamed, organizing, session.cwd, session.id, session.name, session.path]);
+  }, [onDesktopMenu, onRenamed, organizing, session]);
 
   // Fixed-height outer wrapper — content swaps in place so the list never reflows
   return (
@@ -2542,6 +2669,11 @@ function SessionItem({
             </button>
           )}
 
+          {onDesktopMenu && !organizing && !session.transient && <button type="button" aria-label={t("projects.chatActions")} title={t("projects.chatActions")}
+            className="grid size-7 shrink-0 place-items-center rounded text-text-muted hover:bg-bg-selected focus-visible:outline-2 focus-visible:outline-accent"
+            onClick={(event) => { event.stopPropagation(); const rect = event.currentTarget.getBoundingClientRect(); onDesktopMenu(session, rect.right - 176, rect.bottom + 4); }}>
+            <EllipsisIcon />
+          </button>}
           {/* Action buttons — shown on hover */}
           {hovered && !session.transient && (
             !organizing && (
@@ -2579,7 +2711,7 @@ function SessionItem({
                   <path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z" />
                 </svg>
               </button>
-              <button
+              {!onDesktopMenu && <button
                 onClick={handleDeleteClick}
                 title={t("sidebar.deleteWithShiftClick")}
                 style={{
@@ -2607,7 +2739,7 @@ function SessionItem({
                   <path d="M10 11v6M14 11v6" />
                   <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
                 </svg>
-              </button>
+              </button>}
             </div>
             )
           )}

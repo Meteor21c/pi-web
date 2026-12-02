@@ -11,6 +11,7 @@ import {
 import type { AgentSessionLike } from "./pi-types";
 import { createRelaySummaryPolicyExtension } from "./relay-responses";
 import { persistPreparedSession } from "./session-reader";
+import { createSessionStorageDirectory } from "./session-storage";
 import {
   isActiveSubagentStatus,
   subagentFinalText,
@@ -310,9 +311,8 @@ export function createSubagentController(
         settingsManager.getDefaultTools(),
       );
 
-      const sessionManager = isolatedWorktree
-        ? SessionManager.create(childCwd, undefined, { parentSession: parent.sessionFile })
-        : SessionManager.create(parent.cwd, undefined, { parentSession: parent.sessionFile });
+      const storageCwd = isolatedWorktree ? childCwd : parent.cwd;
+      const sessionManager = SessionManager.create(storageCwd, createSessionStorageDirectory(storageCwd), { parentSession: parent.sessionFile });
       const createdAt = new Date().toISOString();
       const metadata: SubagentMetadata = {
         version: 1,

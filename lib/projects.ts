@@ -13,6 +13,24 @@ export interface ProjectSnapshot {
   projects: NamedProject[];
   /** A missing entry is a legacy chat. An explicit null denotes an independent chat. */
   assignments: Record<string, string | null>;
+  archivedSessions?: Record<string, ArchivedProjectSession>;
+  archivedProjects?: NamedProject[];
+}
+
+export interface ArchivedProjectSession {
+  project: NamedProject | null;
+  archivedAt: string;
+  batchId: string;
+  /** Sessions archived by archiving a project are restored with that project. */
+  withProject?: true;
+}
+
+export type ProjectLifecycleAction = "archive-project" | "restore-project" | "delete-project"
+  | "archive-session" | "restore-session" | "delete-session";
+
+export interface ProjectLifecycleResult extends ProjectSnapshot {
+  deletedSessionIds?: string[];
+  restoredProjectId?: string;
 }
 
 /** Browser display check. The server validates actual paths and symbolic links. */

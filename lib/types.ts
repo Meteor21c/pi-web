@@ -339,10 +339,10 @@ export interface SessionInfo {
   /** Named project, explicit standalone chat, or absent for legacy directory grouping. */
   projectId?: string | null;
   parentSessionId?: string; // source session for a fork, or parent session for a subagent
-  /** How this session relates to another session. Forks remain top-level in the
-   *  UI; only subagent relations form a visible parent/child tree. */
+  /** How this session relates to another session. Ordinary forks remain top-level. */
   relation?:
     | { kind: "fork"; originSessionId?: string }
+    | { kind: "side-question"; parentSessionId: string }
     | {
         kind: "subagent";
         parentSessionId: string;

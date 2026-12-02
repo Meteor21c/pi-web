@@ -9,6 +9,8 @@ import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { writePrivateFileAtomicSync } from "./atomic-file";
+import { readSideQuestionParent } from "./session-side-question";
+import { getSessionStorageRoot } from "./session-storage";
 
 export interface ScannedSessionInfo {
 	path: string;
@@ -20,6 +22,7 @@ export interface ScannedSessionInfo {
 	messageCount: number;
 	firstMessage: string;
 	parentSessionPath?: string;
+	sideQuestionParentId?: string;
 }
 
 interface Fingerprint {
@@ -98,6 +101,7 @@ export async function scanSessionFileInfo(
 		let messageCount = 0;
 		let firstMessage = "";
 		let lastActivityTime: number | undefined;
+		let sideQuestionParentId: string | undefined;
 
 		const rl = createInterface({
 			input: createReadStream(filePath, { encoding: "utf8" }),
@@ -119,6 +123,9 @@ export async function scanSessionFileInfo(
 					typeof entry.name === "string" && entry.name.trim()
 						? entry.name.trim()
 						: undefined;
+			}
+			if (entry.type === "custom" && typeof header.id === "string") {
+				sideQuestionParentId = readSideQuestionParent(entry, header.id) ?? sideQuestionParentId;
 			}
 			if (entry.type !== "message") continue;
 			messageCount++;
@@ -166,6 +173,7 @@ export async function scanSessionFileInfo(
 			cwd,
 			name,
 			parentSessionPath,
+			...(sideQuestionParentId ? { sideQuestionParentId } : {}),
 			created: new Date(header.timestamp as string),
 			modified,
 			messageCount,
@@ -246,6 +254,7 @@ function loadPersistedIndex(): void {
 				typeof info.firstMessage !== "string" ||
 				(info.name !== undefined && typeof info.name !== "string") ||
 				(info.parentSessionPath !== undefined && typeof info.parentSessionPath !== "string") ||
+				(info.sideQuestionParentId !== undefined && typeof info.sideQuestionParentId !== "string") ||
 				typeof info.messageCount !== "number" || !Number.isSafeInteger(info.messageCount) || info.messageCount < 0 ||
 				typeof info.created !== "string" || typeof info.modified !== "string"
 			) continue;
@@ -260,6 +269,7 @@ function loadPersistedIndex(): void {
 					cwd: info.cwd,
 					name: info.name,
 					parentSessionPath: info.parentSessionPath,
+					...(typeof info.sideQuestionParentId === "string" ? { sideQuestionParentId: info.sideQuestionParentId } : {}),
 					firstMessage: info.firstMessage,
 					messageCount: info.messageCount,
 					created,
@@ -298,7 +308,7 @@ function queueIndexPersist(): void {
 export async function listSessionsIncremental(): Promise<ScannedSessionInfo[]> {
 	loadPersistedIndex();
 
-	const sessionsDir = join(getAgentDir(), "sessions");
+	const sessionsDir = getSessionStorageRoot();
 	const files = await enumerateSessionFiles(sessionsDir);
 
 	const index = getIndex();

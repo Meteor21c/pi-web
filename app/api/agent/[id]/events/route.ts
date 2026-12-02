@@ -1,6 +1,7 @@
 import { createAgentEventStream } from "@/lib/agent-event-stream";
 import { resolveSessionPath } from "@/lib/session-reader";
 import { getRpcSession, startRpcSession } from "@/lib/rpc-manager";
+import { desktopProjectSessionBlocked } from "@/lib/project-store";
 
 export const dynamic = "force-dynamic";
 
@@ -11,6 +12,7 @@ export async function GET(
 ) {
   const { id } = await params;
   if (req.signal.aborted) return new Response(null, { status: 204 });
+  if (desktopProjectSessionBlocked(id)) return new Response("Archived chats are read-only", { status: 409 });
 
   // Fast path: already-running session
   const session = getRpcSession(id);
@@ -27,6 +29,7 @@ export async function GET(
       return new Response("Session not found", { status: 404 });
     }
     if (req.signal.aborted) return new Response(null, { status: 204 });
+    if (desktopProjectSessionBlocked(id)) return new Response("Archived chats are read-only", { status: 409 });
     sessionPromise = startRpcSession(id, filePath, undefined).then((result) => result.session);
   }
 

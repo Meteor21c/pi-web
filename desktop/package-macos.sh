@@ -96,7 +96,7 @@ for notice in LICENSE LICENSES.chromium.html; do
     cp "$stage/electron/$notice" "$resources/notices/$notice"
   fi
 done
-cp "$desktop_dir/main.cjs" "$desktop_dir/preload.cjs" "$desktop_dir/server.cjs" "$resources/app/"
+cp "$desktop_dir/main.cjs" "$desktop_dir/preload.cjs" "$desktop_dir/server.cjs" "$desktop_dir/session-storage.cjs" "$resources/app/"
 cp "$icon_source" "$resources/app/magent-desktop.png"
 # node-gyp obtains versioned headers as needed. The app's runtime uses the
 # bundled Node executable, npm, and prebuilt native libraries.

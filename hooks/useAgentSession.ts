@@ -182,6 +182,7 @@ export interface UseAgentSessionOptions {
   composerWorkMode?: SessionData["workMode"];
   computerUseApprovalPolicy?: ComputerUseApprovalPolicy;
   previewOnly?: boolean;
+  beforePrompt?: () => Promise<void>;
 }
 
 const PROMPT_SETTLE_INITIAL_DELAY_MS = 800;
@@ -290,7 +291,7 @@ type SlashCommandsResponse = {
 
 export function useAgentSession(opts: UseAgentSessionOptions) {
   const { t } = useI18n();
-  const { subagentMode, composerWorkMode, computerUseApprovalPolicy, previewOnly } = opts;
+  const { subagentMode, composerWorkMode, computerUseApprovalPolicy, previewOnly, beforePrompt } = opts;
   const {
     session, newSessionCwd, projectId, savedCwdOutsideProject, newSessionDraftKey, onAgentEnd, onAttentionNeeded, onSessionCreated, onSessionForked,
     modelsRefreshKey, onBranchDataChange, onSystemPromptChange, onSystemToolsChange, onSystemInfoLoaderChange, onSessionStatsPanelOpen,
@@ -1663,6 +1664,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     let promptRequestStarted = false;
 
     try {
+      await beforePrompt?.();
       await pendingThinkingChangeRef.current;
       await pendingWorkModeChangeRef.current;
       await pendingGoalChangeRef.current;
@@ -1746,7 +1748,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       closeEvents();
       settleUiStage();
     }
-  }, [isNew, newSessionModel, session, ensureNewSession, ensureEventsConnected, promoteNewSession, waitForPromptSettlement, addNotice, cancelEventStreamGrace, closeEvents, composerDraftKey, composerWorkMode, computerUseApprovalPolicy, publishRunClock, reconcileAgentState, restoreSubmission, settleUiStage, subagentMode, syncRunActivity, toolPreset]);
+  }, [isNew, newSessionModel, session, ensureNewSession, ensureEventsConnected, promoteNewSession, waitForPromptSettlement, addNotice, beforePrompt, cancelEventStreamGrace, closeEvents, composerDraftKey, composerWorkMode, computerUseApprovalPolicy, publishRunClock, reconcileAgentState, restoreSubmission, settleUiStage, subagentMode, syncRunActivity, toolPreset]);
 
   const executeBash = useCallback(async (command: string, excludeFromContext: boolean) => {
     if (agentRunningRef.current || bashRunningRef.current) return;

@@ -76,6 +76,10 @@ interface Props {
   previewOnly?: boolean;
   onAskInNewChat?: (prompt: string, sourceSessionId: string, sourceEntryId: string) => Promise<void>;
   onAskInSideChat?: (prompt: string, sourceSessionId: string, sourceEntryId: string) => Promise<void>;
+  onPrepareSideQuestion?: (quote: string, sourceSessionId: string, sourceEntryId: string, approvalPolicy: ComputerUseApprovalPolicy) => void;
+  desktopSideConversation?: boolean;
+  onSideQuestionParentApproval?: (sessionId: string, policy: ComputerUseApprovalPolicy) => void;
+  beforeSideQuestionPrompt?: () => Promise<void>;
   quoteSelectionEnabled?: boolean;
   sidePanel?: boolean;
   initialPrompt?: string;
@@ -338,7 +342,7 @@ function TurnLabels({ message, modelNames, modeLabel }: {
   );
 }
 
-export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initialScrollPosition, onScrollPositionChange, sessionRunning, newSessionCwd, projectId, savedCwdOutsideProject, uploadCwd, newSessionDraftKey, onAgentEnd, onAttentionNeeded, onSessionCreated, onSessionForked, modelsRefreshKey, chatInputRef, onBranchDataChange, onSystemPromptChange, onSystemToolsChange, onToolPresetControlChange, onSessionReloadControlChange, onSystemInfoLoaderChange, onSessionStatsChange, onSessionStatsPanelOpen, onContextUsageChange, onOpenFile, onOpenSession, subagentStatuses, previewOnly = false, onAskInNewChat, onAskInSideChat, quoteSelectionEnabled = false, sidePanel = false, initialPrompt, onInitialPromptConsumed, soundEnabled = true, onSoundToggle, playDoneSound = () => {}, unlockAudio }: Props) {
+export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initialScrollPosition, onScrollPositionChange, sessionRunning, newSessionCwd, projectId, savedCwdOutsideProject, uploadCwd, newSessionDraftKey, onAgentEnd, onAttentionNeeded, onSessionCreated, onSessionForked, modelsRefreshKey, chatInputRef, onBranchDataChange, onSystemPromptChange, onSystemToolsChange, onToolPresetControlChange, onSessionReloadControlChange, onSystemInfoLoaderChange, onSessionStatsChange, onSessionStatsPanelOpen, onContextUsageChange, onOpenFile, onOpenSession, subagentStatuses, previewOnly = false, onAskInNewChat, onAskInSideChat, onPrepareSideQuestion, desktopSideConversation = false, onSideQuestionParentApproval, beforeSideQuestionPrompt, quoteSelectionEnabled = false, sidePanel = false, initialPrompt, onInitialPromptConsumed, soundEnabled = true, onSoundToggle, playDoneSound = () => {}, unlockAudio }: Props) {
   const { t } = useI18n();
   const isMobile = useIsMobile();
   const showMinimapRail = !previewOnly && !sidePanel && !isMobile;
@@ -407,10 +411,11 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
     session, sessionRunning, newSessionCwd, projectId, savedCwdOutsideProject, newSessionDraftKey, onAgentEnd: wrappedOnAgentEnd, onAttentionNeeded, onSessionCreated, onSessionForked,
     modelsRefreshKey, chatInputRef, onBranchDataChange, onSystemPromptChange, onSystemToolsChange, onSystemInfoLoaderChange, onSessionStatsPanelOpen,
     deferInitialScroll: Boolean(pendingScrollRestore),
-    subagentMode: previewOnly || session?.relation?.kind === "subagent" ? undefined : subagentMode,
+    subagentMode: previewOnly || session?.relation?.kind === "subagent" ? undefined : desktopSideConversation ? "off" : subagentMode,
     previewOnly,
     composerWorkMode,
-    computerUseApprovalPolicy: completionNotificationsEnabled ? computerUseApprovalPolicy ?? "ask" : "ask",
+    beforePrompt: beforeSideQuestionPrompt,
+    computerUseApprovalPolicy: completionNotificationsEnabled && !desktopSideConversation ? computerUseApprovalPolicy ?? "ask" : "ask",
   });
   const persistedSessionId = session?.id ?? sessionIdRef.current ?? undefined;
   const goalCardStorageKey = persistedSessionId && `meteoragent:closed-goal:${persistedSessionId}`;
@@ -1260,37 +1265,38 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
       modelScopeWarnings={modelScopeWarnings}
       onModelChange={handleModelChange}
       modelSwitching={modelSwitching}
-      imageModel={selectedImageModel ? { provider: selectedImageModel.providerId, modelId: selectedImageModel.modelId } : null}
-      imageModelList={imageGeneration.models.map((imageModel) => ({
+      imageModel={!desktopSideConversation && selectedImageModel ? { provider: selectedImageModel.providerId, modelId: selectedImageModel.modelId } : null}
+      imageModelList={desktopSideConversation ? undefined : imageGeneration.models.map((imageModel) => ({
         provider: imageModel.providerId,
         providerDisplayName: imageModel.groupName,
         id: imageModel.modelId,
         name: imageModel.modelId,
       }))}
-      onImageModelChange={handleImageModelChange}
+      onImageModelChange={desktopSideConversation ? undefined : handleImageModelChange}
       imageModelSwitching={imageModelSwitching}
       compactError={compactError}
       compactResult={compactResult}
       workMode={data?.workMode ?? "auto"}
       pendingWorkMode={data?.pendingWorkMode}
       onResolvedWorkMode={setComposerWorkMode}
-      showWorkMode={isNew || Boolean(data)}
+      showWorkMode={!desktopSideConversation && (isNew || Boolean(data))}
       workModeDisabled={previewOnly || session?.relation?.kind === "subagent"}
       messagePlaceholder={goalFollowUp ? t("chat.goal.followUpPlaceholder") : undefined}
-      approvalPolicyControl={completionNotificationsEnabled && <ApprovalPolicySelector
+      approvalPolicyControl={!desktopSideConversation && completionNotificationsEnabled && <ApprovalPolicySelector
         policy={computerUseApprovalPolicy ?? "ask"}
         currentRunPolicy={sessionBusy ? activeComputerUseApprovalPolicy ?? "ask" : undefined}
         onChange={(policy) => {
           savePreferredApprovalPolicy(policy);
           setComputerUseApprovalPolicy(policy);
+          if (persistedSessionId) onSideQuestionParentApproval?.(persistedSessionId, policy);
         }}
         disabled={computerUseApprovalPolicy === null}
         limited={limitedTools || planMode}
       />}
-      subagentMode={limitedTools || planMode ? "off" : subagentMode}
-      onSubagentModeChange={projectId !== null && !savedCwdOutsideProject && completionNotificationsEnabled ? handleSubagentModeChange : undefined}
+      subagentMode={desktopSideConversation ? undefined : limitedTools || planMode ? "off" : subagentMode}
+      onSubagentModeChange={!desktopSideConversation && projectId !== null && !savedCwdOutsideProject && completionNotificationsEnabled ? handleSubagentModeChange : undefined}
       subagentModeDisabled={planMode || toolPresetDisabled}
-      subagentModeDialog={completionNotificationsEnabled && limitedTools && (
+      subagentModeDialog={!desktopSideConversation && completionNotificationsEnabled && limitedTools && (
         <dialog
           ref={subagentToolsDialog}
           className={approvalStyles.warning}
@@ -1530,7 +1536,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
               for (let idx = 0; idx < timelineMessages.length;) {
                 if (isSessionForkDivider(timelineMessages[idx])) {
                   const label = t("chat.forkOriginDivider");
-                  rendered.push(
+                  if (!desktopSideConversation) rendered.push(
                     <div key={getMessageKey(idx)} role="separator" aria-label={label} className="my-6 flex items-center gap-3 text-xs text-text-muted">
                       <span aria-hidden="true" className="h-px flex-1 bg-border" />
                       {label}
@@ -1909,12 +1915,22 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
             <span aria-hidden="true" style={{ fontSize: 15 }}>@</span>
             <span>{t("chat.askInCurrent")}</span>
           </button>}
-          {quotedSelection.sourceEntryId && !sessionBusy && (quotedSelection.contextMenu ? onAskInSideChat : onAskInNewChat) && (
+          {!previewOnly && quotedSelection.sourceEntryId && !sessionBusy && (quotedSelection.contextMenu ? onPrepareSideQuestion || onAskInSideChat : onAskInNewChat) && (
             <button
               type="button"
               className="file-viewer-icon-button"
               onPointerDown={(event) => event.preventDefault()}
-              onClick={() => { setQuoteDestination(quotedSelection.contextMenu ? "side-chat" : "new-chat"); setQuoteError(null); window.getSelection()?.removeAllRanges(); }}
+              onClick={() => {
+                const sourceSessionId = sessionIdRef.current ?? session?.id;
+                if (quotedSelection.contextMenu && onPrepareSideQuestion && sourceSessionId && quotedSelection.sourceEntryId) {
+                  onPrepareSideQuestion(quotedSelection.text, sourceSessionId, quotedSelection.sourceEntryId, computerUseApprovalPolicy ?? "ask");
+                  closeQuotedSelection();
+                } else {
+                  setQuoteDestination(quotedSelection.contextMenu ? "side-chat" : "new-chat");
+                  setQuoteError(null);
+                }
+                window.getSelection()?.removeAllRanges();
+              }}
               style={{ width: "auto", height: 35, flex: "0 0 auto", justifyContent: quotedSelection.contextMenu ? "flex-start" : undefined, gap: 5, padding: "0 10px", border: "none", fontSize: 12, fontWeight: 500 }}
             >
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -1949,7 +1965,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
           <div style={{ paddingInlineEnd: showMinimapRail ? CHAT_MINIMAP_WIDTH : 0 }}>
             <div className="chat-column-inset">
               {isEmptyNew && <NewSessionWelcome isMobile={isMobile} chatInputRef={chatInputRef} />}
-              {goalsEnabled && (goalLoadError ? (
+              {!desktopSideConversation && goalsEnabled && (goalLoadError ? (
                 <div className="chat-reading-column mb-2 flex flex-wrap items-center gap-2 text-xs text-text-muted" role="alert">
                   {t("chat.goal.loadFailed")}
                   <button type="button" className="underline" onClick={() => void loadGoal()}>{t("chat.goal.retry")}</button>

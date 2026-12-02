@@ -24,7 +24,11 @@ import { readSessionToolSelection } from "@/lib/session-tool-selection";
 import { readSessionWorkMode } from "@/lib/session-work-mode";
 import { deleteSessionWithGoal } from "@/lib/session-goal";
 import { jsonResponse } from "@/lib/json-response";
-import { sessionProjectId } from "@/lib/project-store";
+import { desktopProjectLifecycleEnabled, desktopProjectSessionBlocked, sessionProjectId } from "@/lib/project-store";
+import { readSideQuestionParent } from "@/lib/session-side-question";
+import { changeDesktopProjectLifecycle } from "@/lib/project-session-lifecycle";
+import { isLocalDesktopRequest } from "@/lib/request-security";
+import { projectErrorResponse } from "../../projects/responses";
 
 export async function GET(
   req: Request,
@@ -76,6 +80,7 @@ export async function GET(
     const toolNames = readSubagentSessionResources(entries as never)?.tools
       ?? readSessionToolSelection(entries as never);
     const projectId = sessionProjectId(id);
+    const sideQuestionParentId = entries.map((entry) => readSideQuestionParent(entry, id)).findLast(Boolean);
     const info = header ? (await attachSessionProjectInfo([{
       path: filePath,
       id: header.id,
@@ -94,7 +99,9 @@ export async function GET(
       parentSessionId,
       ...(subagent
         ? { relation: { kind: "subagent" as const, parentSessionId: subagent.parentSessionId, profile: subagent.profile, description: subagent.description, status: liveRpc?.isRunning() ? "running" as const : subagent.status } }
-        : header.parentSession
+        : sideQuestionParentId
+          ? { relation: { kind: "side-question" as const, parentSessionId: sideQuestionParentId } }
+          : header.parentSession
           ? { relation: { kind: "fork" as const, ...(parentSessionId ? { originSessionId: parentSessionId } : {}) } }
           : {}),
       transient: !filePath || !existsSync(filePath),
@@ -129,6 +136,7 @@ export async function PATCH(
       return NextResponse.json({ error: "name is required" }, { status: 400 });
     }
     const filePath = await resolveSessionPath(id);
+    if (desktopProjectSessionBlocked(id)) return NextResponse.json({ error: "Restore this chat before editing it" }, { status: 409 });
     if (!filePath) {
       return NextResponse.json({ error: "Session not found" }, { status: 404 });
     }
@@ -147,6 +155,15 @@ export async function DELETE(
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
+  if (desktopProjectLifecycleEnabled()) {
+    if (!isLocalDesktopRequest(_req)) return NextResponse.json({ error: "Untrusted desktop request" }, { status: 403 });
+    try {
+      await changeDesktopProjectLifecycle("delete-session", id);
+      return NextResponse.json({ ok: true });
+    } catch (error) {
+      return projectErrorResponse(error);
+    }
+  }
   try {
     const filePath = await resolveSessionPath(id);
     if (!filePath) {

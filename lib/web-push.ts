@@ -6,6 +6,7 @@ import { writePrivateFileAtomicSync } from "./atomic-file";
 import { enLocale } from "./i18n/messages/en";
 import { zhCNLocale } from "./i18n/messages/zh-CN";
 import { getAgentDir } from "./session-reader";
+import { listSessionsIncremental } from "./session-list-scanner";
 
 export interface PushSubscriptionRecord {
   endpoint: string;
@@ -92,7 +93,10 @@ function getDefaultEnvironment(): WebPushEnvironment {
     async listSessionNames() {
       const names = new Map<string, string>();
       try {
-        for (const session of await SessionManager.listAll()) {
+        const sessions = process.env.METEORAGENT_DESKTOP_SESSIONS_DIR
+          ? await listSessionsIncremental()
+          : await SessionManager.listAll();
+        for (const session of sessions) {
           if (session.name) names.set(session.id, session.name);
         }
       } catch {

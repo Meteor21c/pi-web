@@ -8,7 +8,9 @@ import { ChatWindow, type SessionReloadControl } from "./ChatWindow";
 import type { ChatScrollPosition } from "@/lib/chat-scroll-position";
 import { FileViewer } from "./FileViewer";
 import { SideQuestionPanel } from "./SideQuestionPanel";
+import { SideQuestionDraftPanel, SIDE_QUESTION_DRAFT_TAB, type SideQuestionDraft } from "./SideQuestionDraftPanel";
 import { restoreSideQuestionTabs, SIDE_QUESTION_TABS_KEY, sideQuestionTabId } from "./side-question-tabs";
+import { useDesktopSideQuestions } from "./desktop-side-questions";
 import { FileContextMenuProvider } from "./FileActions";
 import { TabBar, type Tab } from "./TabBar";
 import { openFileTab, saveFileViewerState } from "./file-tab-state";
@@ -32,6 +34,8 @@ import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { useAudio } from "@/hooks/useAudio";
 import { copyText } from "@/lib/clipboard";
 import { sendAgentCommand } from "@/lib/agent-client";
+import { buildQuotedSelection } from "@/lib/quoted-selection";
+import { sideQuestionParent } from "@/lib/session-side-question";
 import { getFileName, withProjectQuery } from "@/lib/file-paths";
 import { buildAtMentionText, buildFileAtMentionsText, buildFileLineMentionText } from "@/lib/file-fuzzy";
 import {
@@ -292,6 +296,7 @@ export function AppShell() {
   const [projectsReady, setProjectsReady] = useState(false);
   const activeProjectId = selectedSession ? assignedProjectId(selectedSession, projectSnapshot) : newSessionProjectId;
   const activeProject = projectSnapshot.projects.find((project) => project.id === activeProjectId);
+  const selectedSessionArchived = Boolean(selectedSession && projectSnapshot.archivedSessions?.[selectedSession.id]);
   const projectDirectoriesKey = activeProject
     ? JSON.stringify([activeProject.directories.toSorted(), activeProject.unavailableDirectories?.toSorted() ?? []])
     : null;
@@ -684,8 +689,14 @@ export function AppShell() {
   const [terminalTabs, setTerminalTabs] = useState<TerminalTab[]>([]);
   const [terminalsRestored, setTerminalsRestored] = useState(false);
   const [sideQuestionIds, setSideQuestionIds] = useState<string[]>([]);
+  const [legacySideQuestionIds, setLegacySideQuestionIds] = useState<ReadonlySet<string>>(() => new Set());
   const [sideQuestionsRestored, setSideQuestionsRestored] = useState(false);
   const [sideQuestionPrompts, setSideQuestionPrompts] = useState<Record<string, string>>({});
+  const [sideQuestionDraft, setSideQuestionDraft] = useState<SideQuestionDraft | null>(null);
+  const parentQuestionSettingsRef = useRef(new Map<string, { approvalPolicy: SideQuestionDraft["approvalPolicy"]; saved: Promise<void> }>());
+  const desktopSideQuestions = useDesktopSideQuestions();
+  const selectedSideQuestionParentId = desktopSideQuestions && selectedSession
+    ? sideQuestionParent(selectedSession, legacySideQuestionIds) : undefined;
   const activeSideQuestionId = sideQuestionIds.find((id) => sideQuestionTabId(id) === activeFileTabId);
   const lastSideQuestionTabId = sideQuestionIds.length ? sideQuestionTabId(sideQuestionIds[sideQuestionIds.length - 1]) : null;
   const panelTabs: Tab[] = [...fileTabs, ...terminalTabs.map((tab) => ({
@@ -699,12 +710,16 @@ export function AppShell() {
     label: previewTitle,
     filePath: "",
     kind: "subagent" as const,
-  }] : []), ...sideQuestionIds.map((id): Tab => ({
-    id: sideQuestionTabId(id),
-    label: sessionCatalog.find((session) => session.id === id)?.name ?? translate("chat.sideQuestionTab"),
-    filePath: "",
-    kind: "side-chat",
-  }))];
+  }] : []), ...sideQuestionIds.map((id): Tab => {
+    const side = sessionCatalog.find((session) => session.id === id);
+    return {
+      id: sideQuestionTabId(id),
+      label: desktopSideQuestions && legacySideQuestionIds.has(id)
+        ? translate("chat.sideQuestionTab") : side?.name ?? translate("chat.sideQuestionTab"),
+      filePath: "",
+      kind: "side-chat",
+    };
+  }), ...(sideQuestionDraft ? [{ id: SIDE_QUESTION_DRAFT_TAB, label: translate("chat.sideQuestionTab"), filePath: "", kind: "side-chat" as const }] : [])];
 
   useEffect(() => {
     try {
@@ -733,6 +748,7 @@ export function AppShell() {
     try {
       const saved = restoreSideQuestionTabs(window.localStorage.getItem(SIDE_QUESTION_TABS_KEY));
       setSideQuestionIds(saved.sessionIds);
+      setLegacySideQuestionIds(new Set(saved.knownSessionIds));
       if (saved.activeId) {
         setActiveFileTabId(saved.activeId);
         setRightPanelOpen(saved.open);
@@ -746,11 +762,12 @@ export function AppShell() {
     try {
       window.localStorage.setItem(SIDE_QUESTION_TABS_KEY, JSON.stringify({
         sessionIds: sideQuestionIds,
+        ...(desktopSideQuestions ? { knownSessionIds: Array.from(legacySideQuestionIds) } : {}),
         activeId: activeSideQuestionId ? activeFileTabId : null,
         open: rightPanelOpen,
       }));
     } catch { /* Storage is optional. Sessions are still saved by Pi. */ }
-  }, [activeFileTabId, activeSideQuestionId, rightPanelOpen, sideQuestionIds, sideQuestionsRestored]);
+  }, [activeFileTabId, activeSideQuestionId, desktopSideQuestions, legacySideQuestionIds, rightPanelOpen, sideQuestionIds, sideQuestionsRestored]);
 
   const handleFileViewerStateChange = useCallback((
     tabId: string,
@@ -1329,6 +1346,54 @@ export function AppShell() {
     void refreshProjectSnapshot();
   }, [isMobile, refreshProjectSnapshot, translate]);
 
+  const openSavedSideQuestion = useCallback((id: string) => {
+    setSideQuestionIds((ids) => ids.includes(id) ? ids : [...ids, id]);
+    setActiveFileTabId(sideQuestionTabId(id));
+    setRightPanelOpen(true);
+    if (isMobile) setSidebarOpen(false);
+  }, [isMobile]);
+
+  const prepareSideQuestion = useCallback((quote: string, parentId: string, entryId: string, approvalPolicy: SideQuestionDraft["approvalPolicy"]) => {
+    if (!selectedSession || selectedSession.id !== parentId) return;
+    setSideQuestionDraft({ id: crypto.randomUUID(), parentId, entryId, quote, approvalPolicy,
+      cwd: selectedSession.cwd, standalone: activeProjectId === null || savedCwdOutsideProject });
+    setActiveFileTabId(SIDE_QUESTION_DRAFT_TAB);
+    setRightPanelOpen(true);
+    if (isMobile) setSidebarOpen(false);
+  }, [activeProjectId, isMobile, savedCwdOutsideProject, selectedSession]);
+
+  const saveSideQuestionParentApproval = useCallback((parentId: string, approvalPolicy: SideQuestionDraft["approvalPolicy"]) => {
+    const pending = parentQuestionSettingsRef.current.get(parentId)?.saved ?? Promise.resolve();
+    const saved = pending.catch(() => {}).then(() => sendAgentCommand<void>(parentId, {
+      type: "set_side_question_parent_approval", policy: approvalPolicy,
+    }));
+    parentQuestionSettingsRef.current.set(parentId, { approvalPolicy, saved });
+    void saved.catch(() => {}); // The next side prompt can show and recover this error.
+  }, []);
+
+  const waitForSideQuestionParent = useCallback(async (parentId: string) => {
+    try { await parentQuestionSettingsRef.current.get(parentId)?.saved; }
+    catch { throw new Error(translate("chat.sideQuestionSettingsFailed")); }
+  }, [translate]);
+
+  const submitSideQuestion = useCallback(async (question: string, model: { provider: string; modelId: string } | null) => {
+    const draft = sideQuestionDraft;
+    if (!draft) return;
+    await waitForSideQuestionParent(draft.parentId);
+    const result = await sendAgentCommand<{ newSessionId?: string }>(draft.parentId, {
+      type: "fork_side_question", entryId: draft.entryId, title: question, model,
+      computerUseApprovalPolicy: parentQuestionSettingsRef.current.get(draft.parentId)?.approvalPolicy ?? draft.approvalPolicy,
+    });
+    if (!result?.newSessionId) throw new Error(translate("chat.quoteForkFailed"));
+    const id = result.newSessionId;
+    const prompt = buildQuotedSelection(draft.quote, translate("chat.quoteIntro"), translate("chat.quoteQuestion"));
+    setSideQuestionPrompts((prompts) => ({ ...prompts, [id]: `${prompt} ${question}` }));
+    setSideQuestionDraft((current) => current?.id === draft.id ? null : current);
+    openSavedSideQuestion(id);
+    setRefreshKey((key) => key + 1);
+    void refreshProjectSnapshot();
+  }, [openSavedSideQuestion, refreshProjectSnapshot, sideQuestionDraft, translate, waitForSideQuestionParent]);
+
   const clearSideQuestionPrompt = useCallback((id: string) => {
     setSideQuestionPrompts((prompts) => {
       if (!Object.hasOwn(prompts, id)) return prompts;
@@ -1423,6 +1488,13 @@ export function AppShell() {
   };
 
   const handleCloseFileTab = useCallback((tabId: string) => {
+    if (tabId === SIDE_QUESTION_DRAFT_TAB) {
+      setSideQuestionDraft(null);
+      const next = lastSideQuestionTabId ?? fileTabs.at(-1)?.id ?? terminalTabs.at(-1)?.id ?? subagentPreviewId ?? null;
+      setActiveFileTabId((current) => current === tabId ? next : current);
+      if (!next) setRightPanelOpen(false);
+      return;
+    }
     const sideSessionId = sideQuestionIds.find((id) => sideQuestionTabId(id) === tabId);
     if (sideSessionId) {
       const remaining = sideQuestionIds.filter((id) => id !== sideSessionId);
@@ -1560,6 +1632,10 @@ export function AppShell() {
         onBackgroundTaskDone={handleBackgroundTaskDone}
         onRunningSessionIdsChange={handleRunningSessionIdsChange}
         onSessionsChange={handleSessionsChange}
+        desktopSideQuestions={desktopSideQuestions}
+        legacySideQuestionIds={legacySideQuestionIds}
+        activeSideQuestionId={rightPanelOpen ? activeSideQuestionId : undefined}
+        onOpenSideQuestion={openSavedSideQuestion}
       />
       <SidebarAccountMenu
         cwd={projectTrustCwd}
@@ -1623,7 +1699,7 @@ export function AppShell() {
   };
 
   const renderChatToolbarActions = (mobile: boolean) => {
-    if (!mobile && !showChat) return null;
+    if (selectedSessionArchived || (!mobile && !showChat)) return null;
     const reloadControl = showChat && sessionReloadControl?.sessionId === selectedSession?.id ? sessionReloadControl : null;
     const reloadLabel = translate(reloadControl?.busy ? "i18n.reloading" : "i18n.reloadSession");
     return (
@@ -2647,6 +2723,7 @@ export function AppShell() {
             {translate("projects.originalFolderUnavailable")}
           </p>
         )}
+        {selectedSessionArchived && <p className="px-4 py-2 text-xs text-text-muted" role="status">{translate("projects.archivedReadOnly")}</p>}
 
         {/* Chat content */}
         <div style={{ flex: 1, overflow: "hidden", position: "relative" }}>
@@ -2654,6 +2731,7 @@ export function AppShell() {
             <ChatWindow
               key={sessionKey}
               session={selectedSession}
+              previewOnly={selectedSessionArchived}
               searchTarget={searchTarget?.sessionId === selectedSession?.id ? searchTarget : null}
               onSearchTargetHandled={handleSearchTargetHandled}
               initialScrollPosition={selectedSession ? sessionScrollPositionsRef.current.get(selectedSession.id) ?? null : null}
@@ -2683,7 +2761,16 @@ export function AppShell() {
               onOpenSession={handleOpenSubagent}
               subagentStatuses={subagentStatuses}
               onAskInNewChat={handleAskInNewChat}
-              onAskInSideChat={handleAskInSideChat}
+              onAskInSideChat={desktopSideQuestions ? undefined : handleAskInSideChat}
+              onPrepareSideQuestion={desktopSideQuestions && !selectedSessionArchived && !selectedSideQuestionParentId ? prepareSideQuestion : undefined}
+              desktopSideConversation={Boolean(selectedSideQuestionParentId)}
+              onSideQuestionParentApproval={desktopSideQuestions && !selectedSessionArchived && !selectedSideQuestionParentId ? saveSideQuestionParentApproval : undefined}
+              beforeSideQuestionPrompt={selectedSideQuestionParentId && selectedSession ? async () => {
+                await waitForSideQuestionParent(selectedSideQuestionParentId);
+                if (legacySideQuestionIds.has(selectedSession.id) && selectedSession.relation?.kind === "fork") {
+                  await sendAgentCommand(selectedSession.id, { type: "adopt_side_question", parentId: selectedSideQuestionParentId });
+                }
+              } : undefined}
               quoteSelectionEnabled={quoteSelectionEnabled}
               initialPrompt={pendingQuotePrompt?.sessionId === selectedSession?.id ? pendingQuotePrompt?.text : undefined}
               onInitialPromptConsumed={() => setPendingQuotePrompt(null)}
@@ -2806,11 +2893,18 @@ export function AppShell() {
 
         {/* Only the active viewer is mounted. Lightweight per-tab state is restored on activation. */}
         <div style={{ flex: 1, minHeight: 0, overflow: "hidden", paddingBottom: "env(safe-area-inset-bottom)" }}>
-          {activeSideQuestionId && rightPanelOpen ? (
+          {/* Keep an unfinished question mounted when switching to another tab. */}
+          {sideQuestionDraft && <div className="h-full" hidden={activeFileTabId !== SIDE_QUESTION_DRAFT_TAB}>
+            <SideQuestionDraftPanel key={sideQuestionDraft.id} draft={sideQuestionDraft} onSubmit={submitSideQuestion} />
+          </div>}
+          {activeFileTabId === SIDE_QUESTION_DRAFT_TAB ? null : activeSideQuestionId && rightPanelOpen ? (
             <SideQuestionPanel
               key={activeSideQuestionId}
               sessionId={activeSideQuestionId}
               projectSnapshot={projectSnapshot}
+              desktopConversation={desktopSideQuestions}
+              legacyQuestion={desktopSideQuestions && legacySideQuestionIds.has(activeSideQuestionId)}
+              waitForParentSettings={waitForSideQuestionParent}
               openInMain={selectedSession?.id === activeSideQuestionId}
               sessionRunning={runningSessionIds.has(activeSideQuestionId)}
               initialPrompt={sideQuestionPrompts[activeSideQuestionId]}

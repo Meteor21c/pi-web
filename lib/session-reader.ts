@@ -10,6 +10,7 @@ import { normalizeToolCalls } from "./normalize";
 import { getThinkingPreview } from "./message-display";
 import { projectIdentityKey } from "./project-identity";
 import { sessionPathKey } from "./session-path";
+import { getSessionStorageRoot, remapSessionStoragePath } from "./session-storage";
 import { MAX_TOOL_RESULT_IMAGE_BYTES, TOOL_RESULT_IMAGE_MIMES } from "./tool-result-images";
 import { resolveProject, type ProjectInfo } from "./worktree";
 import { readSubagentRun, SUBAGENT_META_TYPE } from "./subagents";
@@ -150,7 +151,7 @@ async function loadAllSessions(): Promise<SessionInfo[]> {
 
   const sessions = scanned.map((s) => {
     cacheSessionPath(s.id, s.path);
-    const originSessionId = s.parentSessionPath ? pathToId.get(sessionPathKey(s.parentSessionPath)) : undefined;
+    const originSessionId = s.parentSessionPath ? pathToId.get(sessionPathKey(remapSessionStoragePath(s.parentSessionPath))) : undefined;
     let subagent = null;
     if (s.parentSessionPath) {
       try {
@@ -169,7 +170,9 @@ async function loadAllSessions(): Promise<SessionInfo[]> {
       parentSessionId: originSessionId,
       ...(subagent
         ? { relation: { kind: "subagent" as const, parentSessionId: subagent.parentSessionId, profile: subagent.profile, description: subagent.description, status: subagent.status } }
-        : s.parentSessionPath
+        : s.sideQuestionParentId
+          ? { relation: { kind: "side-question" as const, parentSessionId: s.sideQuestionParentId } }
+          : s.parentSessionPath
           ? { relation: { kind: "fork" as const, ...(originSessionId ? { originSessionId } : {}) } }
           : {}),
       transient: false,
@@ -232,7 +235,7 @@ const SESSION_LIST_CACHE_TTL_MS = 30_000;
 const SESSION_ID_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
 
 function defaultSessionsDir(): string {
-  return join(getAgentDir(), "sessions");
+  return getSessionStorageRoot();
 }
 
 function resolvePathWithinDefaultSessions(
@@ -351,11 +354,12 @@ export async function resolveSessionPath(sessionId: string): Promise<string | nu
 }
 
 export async function resolveSessionIdByPath(filePath: string): Promise<string | undefined> {
-  const pathKey = sessionPathKey(filePath);
+  const currentPath = remapSessionStoragePath(filePath);
+  const pathKey = sessionPathKey(currentPath);
   const cached = getPathToIdCache().get(pathKey);
   if (cached) return cached;
 
-  const targetedId = findSessionIdByPath(filePath);
+  const targetedId = findSessionIdByPath(currentPath);
   if (targetedId) return targetedId;
 
   await listAllSessions();
