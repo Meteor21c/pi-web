@@ -79,21 +79,30 @@ function containsPath(parent, child) {
   return relative === "" || (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`));
 }
 
-async function validateWindowsInventory(directory) {
+async function validateWindowsInventory(directory, { allowPreviousRuntime = false } = {}) {
   const manifestPath = path.join(directory, WINDOWS_INVENTORY);
   await assertRegular(manifestPath);
   const expected = await readJSON(manifestPath);
-  const expectedFiles = Array.isArray(expected) && expected.every((name) => typeof name === "string") ? [...expected, WINDOWS_INVENTORY].sort() : [];
-  const actual = (await fs.readdir(directory, { withFileTypes: true, recursive: true })).flatMap((entry) => {
+  const expectedFiles = new Set(Array.isArray(expected) && expected.every((name) => typeof name === "string")
+    ? [...expected, WINDOWS_INVENTORY] : []);
+  const files = new Set();
+  let valid = expectedFiles.size > 1;
+  let hasAdditionalRuntimeFiles = false;
+  for (const entry of await fs.readdir(directory, { withFileTypes: true, recursive: true })) {
+    if (entry.isDirectory()) continue;
     const relative = path.relative(directory, path.join(entry.parentPath, entry.name)).split(path.sep).join("/");
-    if (entry.isFile()) return [relative];
-    return entry.isDirectory() ? [] : [`!${relative}`];
-  }).sort();
-  if (expectedFiles.length === actual.length && expectedFiles.every((name, index) => name === actual[index])) return;
-  throw Object.assign(new Error("安装目录中有额外文件。请使用安装包手动更新。"), { updateCode: "unavailable" });
+    if (!entry.isFile()) valid = false;
+    else if (expectedFiles.has(relative)) files.add(relative);
+    else if (allowPreviousRuntime && /^resources\/runtime\/webagent\/(?:\.next|node_modules)\//.test(relative)) hasAdditionalRuntimeFiles = true;
+    else valid = false;
+  }
+  if (!valid || files.size !== expectedFiles.size) {
+    throw Object.assign(new Error("安装目录中有额外文件。请使用安装包手动更新。"), { updateCode: "unavailable" });
+  }
+  return { hasAdditionalRuntimeFiles };
 }
 
-async function checkInstall(directory, platform, version) {
+async function checkInstall(directory, platform, version, options) {
   await assertDirectory(directory);
   const mac = platform === "macos-arm64";
   const executable = path.join(directory, mac ? MAC_EXECUTABLE : WINDOWS_EXECUTABLE);
@@ -104,7 +113,7 @@ async function checkInstall(directory, platform, version) {
   if (shell.name !== "meteoragent-desktop-beta" || shell.version !== version || runtime.version !== version) {
     throw new Error("安装目录中的应用版本不匹配。");
   }
-  if (!mac) await validateWindowsInventory(directory);
+  return mac ? null : validateWindowsInventory(directory, options);
 }
 
 async function checkMacIdentity(directory, version) {
@@ -271,7 +280,7 @@ async function runHelper(options) {
     await waitFor(() => readIfPresent(path.join(job, "armed.json")), 30_000, "应用取消了更新。");
     armed = true;
     await waitForShutdown([options.appPid, options.backendPid], 30_000);
-    await checkInstall(installDirectory, platform, currentVersion);
+    const previousInventory = await checkInstall(installDirectory, platform, currentVersion, { allowPreviousRuntime: true });
     if (platform === "macos-arm64") {
       await exec("/usr/bin/codesign", ["--verify", "--deep", "--strict", installDirectory], { timeout: 60_000 });
     }
@@ -288,7 +297,7 @@ async function runHelper(options) {
     }, HEALTH_TIMEOUT, "新版应用启动超时。");
     await writeResult(options, "installed").catch(() => {});
     // The old app is disposable only after the replacement finished startup.
-    await discardOwnDirectory(path.dirname(previous)).catch(() => {});
+    if (!previousInventory?.hasAdditionalRuntimeFiles) await discardOwnDirectory(path.dirname(previous)).catch(() => {});
     await discardOwnDirectory(job).catch(() => {});
   } catch (error) {
     if (!armed) return;
@@ -332,7 +341,7 @@ async function prepareDesktopInstall(input) {
   await fs.access(parent, constants.W_OK).catch(() => {
     throw Object.assign(new Error("当前安装位置不支持自动更新。"), { updateCode: "unavailable" });
   });
-  await checkInstall(installDirectory, platform, currentVersion);
+  await checkInstall(installDirectory, platform, currentVersion, { allowPreviousRuntime: true });
   if (platform === "macos-arm64") await checkMacIdentity(installDirectory, currentVersion);
   await verifyInstaller(input);
   await fs.mkdir(stateDir(userData), { recursive: true, mode: 0o700 });
