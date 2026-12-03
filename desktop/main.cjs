@@ -4,11 +4,13 @@
 const { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, session, shell } = require("electron");
 const { fork } = require("node:child_process");
 const { randomBytes } = require("node:crypto");
-const { createWriteStream, mkdirSync } = require("node:fs");
+const { createWriteStream, existsSync, mkdirSync } = require("node:fs");
 const { homedir } = require("node:os");
 const { delimiter, dirname, join, resolve } = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
 const { createSessionStorage } = require("./session-storage.cjs");
+const { createDesktopUpdater } = require("./update-manager.cjs");
+const { prepareDesktopInstall, readDesktopUpdateResult, signalDesktopUpdateReady } = require("./update-apply.cjs");
 
 const title = "MeteorAgent Beta";
 const appId = "fun.meteor21c.magent.desktop.beta";
@@ -35,6 +37,7 @@ if (profilePath) {
 const agentDir = resolve(process.env.PI_CODING_AGENT_DIR?.replace(/^~(?=$|[/\\])/, homedir()) || join(homedir(), ".pi", "agent"));
 const installDirectory = onWindows ? dirname(process.execPath) : resolve(process.resourcesPath, "../..");
 const sessionStorage = createSessionStorage(app.getPath("userData"), join(agentDir, "sessions"), installDirectory);
+const desktopPlatform = onWindows ? "windows-x64" : "macos-arm64";
 
 let mainWindow;
 let backend;
@@ -43,6 +46,63 @@ let logPath;
 let authenticated = false;
 let quitting = false;
 let sessionStorageChanging = false;
+let updateHandoff = false;
+const pendingWrites = new Set();
+
+const desktopUpdater = createDesktopUpdater({
+  platform: desktopPlatform,
+  currentVersion: app.getVersion(),
+  userData: app.getPath("userData"),
+  // The macOS bundle keeps Electron's original executable name.
+  supported: __dirname === join(process.resourcesPath, "app") && existsSync(nodeExecutable)
+    && ((onMac && process.arch === "arm64") || (onWindows && process.arch === "x64")),
+  runningSessions: runningUpdateSessions,
+  prepareInstall: async (installerPath, installer, assertIdle) => {
+    try {
+      await prepareDesktopInstall({
+        platform: desktopPlatform,
+        installerPath,
+        installDirectory,
+        nodeExecutable,
+        appPid: process.pid,
+        backendPid: backend?.pid,
+        userData: app.getPath("userData"),
+        currentVersion: app.getVersion(),
+        targetVersion: installer.version,
+        relaunchArgs: profilePath ? [`--user-data-dir=${profilePath}`] : [],
+        sha256: installer.sha256,
+        bytes: installer.bytes,
+        beforeHandoff: async () => {
+          updateHandoff = true;
+          if (pendingWrites.size || sessionStorageChanging || quitting) throw Object.assign(new Error("busy"), { updateCode: "busy" });
+          await assertIdle();
+        },
+      });
+    } catch (error) {
+      updateHandoff = false;
+      throw error;
+    }
+  },
+  onHandoff: () => app.quit(),
+  log: (message) => log?.write(`\n${message}\n`),
+});
+
+async function runningUpdateSessions() {
+  if (!authenticated || !backend?.connected || quitting) throw new Error("Desktop service is unavailable");
+  const [cookie] = await session.defaultSession.cookies.get({ url: origin, name: webSessionCookie });
+  if (!cookie) throw new Error("Desktop service is not authenticated");
+  const response = await fetch(`${origin}/api/app-update/install`, {
+    headers: { Cookie: `${webSessionCookie}=${cookie.value}` },
+    redirect: "error",
+    signal: AbortSignal.timeout(3000),
+  });
+  if (!response.ok) throw new Error(`Desktop session status returned HTTP ${response.status}`);
+  const { runningSessionIds } = await response.json();
+  if (!Array.isArray(runningSessionIds) || !runningSessionIds.every((id) => typeof id === "string")) {
+    throw new Error("Invalid desktop session status");
+  }
+  return runningSessionIds;
+}
 
 function parseUrl(value) {
   try {
@@ -206,7 +266,7 @@ function serverEnvironment(password, storage) {
     PI_WEB_HOSTNAME: host,
     METEORAGENT_LAUNCH_HOSTNAME: host,
     PI_WEB_PASSWORD: password,
-    METEORAGENT_DESKTOP_PLATFORM: onWindows ? "windows-x64" : "macos-arm64",
+    METEORAGENT_DESKTOP_PLATFORM: desktopPlatform,
     METEORAGENT_DESKTOP_SESSIONS_DIR: storage.directory ?? "",
     METEORAGENT_DESKTOP_PREVIOUS_SESSIONS_DIRS: JSON.stringify(storage.previous),
     PI_WEB_DISABLE_SELF_UPDATE: "1",
@@ -276,6 +336,15 @@ function requireMainWindow(event) {
 }
 
 async function start() {
+  ipcMain.handle("magent:desktop-update-status", async (event) => {
+    requireMainWindow(event);
+    const runningSessionIds = await runningUpdateSessions().catch(() => []);
+    return { ...desktopUpdater.getProgress(), runningSessionIds };
+  });
+  ipcMain.handle("magent:desktop-update-start", (event, version) => {
+    requireMainWindow(event);
+    return { ...desktopUpdater.start(version), runningSessionIds: [] };
+  });
   ipcMain.handle("magent:select-directory", async (event) => {
     const window = requireMainWindow(event);
     const selected = await dialog.showOpenDialog(window, { properties: ["openDirectory"] });
@@ -308,9 +377,18 @@ async function start() {
   });
   // HTTP cookies are scoped to a host, so keep this profile's loopback requests
   // on the desktop service's port.
-  session.defaultSession.webRequest.onBeforeRequest({ urls: [`http://${host}/*`, `https://${host}/*`] }, (details, done) => {
-    done({ cancel: !isLocal(details.url) });
+  const loopbackRequests = { urls: [`http://${host}/*`, `https://${host}/*`] };
+  const { webRequest } = session.defaultSession;
+  webRequest.onBeforeRequest(loopbackRequests, (details, done) => {
+    if (!isLocal(details.url)) return done({ cancel: true });
+    if (details.method !== "GET" && details.method !== "HEAD" && new URL(details.url).pathname.startsWith("/api/")) {
+      if (updateHandoff) return done({ cancel: true });
+      pendingWrites.add(details.id);
+    }
+    done({ cancel: false });
   });
+  webRequest.onCompleted(loopbackRequests, ({ id }) => pendingWrites.delete(id));
+  webRequest.onErrorOccurred(loopbackRequests, ({ id }) => pendingWrites.delete(id));
   const permissions = new Set(["clipboard-sanitized-write", "notifications"]);
   session.defaultSession.setPermissionCheckHandler((_, permission, requestingOrigin) => (
     isLocal(requestingOrigin) && permissions.has(permission)
@@ -337,8 +415,10 @@ async function start() {
     { role: "viewMenu" },
     { role: "windowMenu" },
   ]));
+  desktopUpdater.restoreResult(await readDesktopUpdateResult(app.getPath("userData")).catch(() => null));
   await startBackend(await sessionStorage.prepare());
   await showWindow();
+  await signalDesktopUpdateReady({ userData: app.getPath("userData"), version: app.getVersion() });
 }
 
 if (!app.requestSingleInstanceLock()) {

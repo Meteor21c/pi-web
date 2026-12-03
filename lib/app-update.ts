@@ -1,8 +1,9 @@
-const STABLE_VERSION_PATTERN = /^(\d+)\.(\d+)\.(\d+)$/;
+import desktopManifest from "../desktop/update-manifest.cjs";
+
+const { parseStableVersion, parseDesktopInstaller } = desktopManifest;
 const SHA256_PATTERN = /^[a-f0-9]{64}$/;
 const MAX_UPDATE_BYTES = 512 * 1024 * 1024;
-const DESKTOP_RELEASE_BASE = "https://dl.meteor21c.fun/desktop/";
-const MAX_DESKTOP_INSTALLER_BYTES = 2 * 1024 * 1024 * 1024;
+export const { desktopManifestUrl, isNewerStableVersion } = desktopManifest;
 
 export type DesktopUpdatePlatform = "macos-arm64" | "windows-x64";
 
@@ -17,28 +18,6 @@ export interface AppUpdateManifest {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function parseStableVersion(version: string): [number, number, number] | null {
-  const match = STABLE_VERSION_PATTERN.exec(version);
-  if (!match) return null;
-
-  const parts = match.slice(1).map(Number);
-  if (parts.some((part) => !Number.isSafeInteger(part))) return null;
-  return parts as [number, number, number];
-}
-
-export function isNewerStableVersion(candidate: string, current: string): boolean {
-  const candidateParts = parseStableVersion(candidate);
-  const currentParts = parseStableVersion(current);
-  if (!candidateParts || !currentParts) return false;
-
-  for (let index = 0; index < candidateParts.length; index += 1) {
-    if (candidateParts[index] !== currentParts[index]) {
-      return candidateParts[index] > currentParts[index];
-    }
-  }
-  return false;
 }
 
 export function getMeteorAgentReleaseUrl(version: string): string | null {
@@ -62,19 +41,14 @@ function readReleaseInfo(value: Record<string, unknown>) {
 }
 
 export function parseDesktopUpdateManifest(value: unknown, platform: DesktopUpdatePlatform) {
-  if (!isRecord(value) || typeof value.version !== "string" || !parseStableVersion(value.version)) return null;
-  if (!isRecord(value.installers)) return null;
-  const installer = value.installers[platform];
-  if (!isRecord(installer)) return null;
-  const suffix = platform === "macos-arm64" ? "macOS-arm64.dmg" : "Windows-x64-Setup.exe";
-  const filename = `MeteorAgent-Desktop-Beta-${value.version}-${suffix}`;
-  if (installer.artifact !== filename || typeof installer.sha256 !== "string" || !SHA256_PATTERN.test(installer.sha256)) return null;
-  if (typeof installer.bytes !== "number" || !Number.isSafeInteger(installer.bytes)
-    || installer.bytes <= 0 || installer.bytes >= MAX_DESKTOP_INSTALLER_BYTES) return null;
+  if (!isRecord(value)) return null;
+  const installer = parseDesktopInstaller(value, platform);
+  if (!installer) return null;
   return {
-    version: value.version,
-    releaseUrl: new URL(`${value.version}/${filename}`, DESKTOP_RELEASE_BASE).href,
+    version: installer.version,
+    releaseUrl: installer.url,
     bytes: installer.bytes,
+    automatic: installer.automatic,
     ...readReleaseInfo(value),
   };
 }

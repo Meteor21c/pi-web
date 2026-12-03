@@ -96,7 +96,7 @@ for notice in LICENSE LICENSES.chromium.html; do
     cp "$stage/electron/$notice" "$resources/notices/$notice"
   fi
 done
-cp "$desktop_dir/main.cjs" "$desktop_dir/preload.cjs" "$desktop_dir/server.cjs" "$desktop_dir/session-storage.cjs" "$resources/app/"
+cp "$desktop_dir/"{main,preload,server,session-storage,update-apply,update-manager,update-manifest,update-patch}.cjs "$resources/app/"
 cp "$icon_source" "$resources/app/magent-desktop.png"
 # node-gyp obtains versioned headers as needed. The app's runtime uses the
 # bundled Node executable, npm, and prebuilt native libraries.
@@ -212,4 +212,5 @@ echo "Creating disk image…"
 hdiutil create -srcfolder "$image" -volname "$app_name" -format UDZO -imagekey zlib-level=9 "$dmg"
 hdiutil verify "$dmg"
 (cd "$output" && shasum -a 256 "$(basename "$dmg")" > SHA256SUMS)
+printf '1\n' > "$output/desktop-updater-protocol.txt"
 printf 'Installer: %s\n' "$dmg"

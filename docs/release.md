@@ -59,7 +59,20 @@ bash desktop/package-windows.sh "$CUSTOMER_RELEASE_DIR"
 python3 ../meteoragent-brand/scripts/desktop_manifest.py "$CUSTOMER_RELEASE_DIR" "$MAC_DMG" "$WINDOWS_SETUP" "$DESKTOP_MANIFEST"
 ```
 
-Set `MAC_DMG` and `WINDOWS_SETUP` to the exact outputs printed by the packagers. Name the manifest `desktop-latest.json` for GitHub. Pass the same three files to the download publisher using `METEOR_DESKTOP_MAC_DMG`, `METEOR_DESKTOP_WINDOWS_EXE`, and `METEOR_DESKTOP_MANIFEST`. The desktop update channel chooses the current platform's latest complete release from `/desktop/latest.json`. The update prompt opens the matching installer and the user applies it after quitting the app.
+Set `MAC_DMG` and `WINDOWS_SETUP` to the exact outputs printed by the packagers. Name the manifest `desktop-latest.json` for GitHub. When both packagers supply the native updater protocol marker alongside their output, the manifest generator declares `desktopUpdaterProtocol: 1`. Keep the full installers available for first installs, older clients, and update fallback.
+
+A release can also offer smaller downloads from specific prior versions. Generate each patch from the exact verified installers for the same platform. For example, for a macOS update from 0.1.33:
+
+```bash
+node desktop/update-patch.cjs --from 0.1.33 --platform macos-arm64 \
+  --base "$PREVIOUS_MAC_DMG" --target "$MAC_DMG" \
+  --manifest "$DESKTOP_MANIFEST" --manifest-out "$PATCHED_DESKTOP_MANIFEST" \
+  --output-dir "$(dirname "$PATCHED_DESKTOP_MANIFEST")"
+```
+
+Use the output manifest as the input for a second platform or another base version. The generator omits patches that would save less than 5% of the full download. Publish verified patch files alongside both complete installers at `/desktop/<target-version>/` before switching `/desktop/latest.json`. The combined download publisher accepts `METEOR_DESKTOP_MAC_DMG`, `METEOR_DESKTOP_WINDOWS_EXE`, and `METEOR_DESKTOP_MANIFEST`, and reads patch files from the selected manifest's directory.
+
+Desktop clients with the updater download and verify the candidate in the app, wait for active conversations to finish, and restart after staging. The updater can use a patch when it has the exact verified base installer in its local cache. A fresh manual installation may need one full in-app update to populate that cache. Clients without the native updater continue to open the complete installation package. Test subsequent macOS and Windows updates with isolated installed copies and profiles, including target startup failure, rollback, and updates from paths containing spaces.
 
 Starting with v0.1.6, a launcher/global-CLI installation also enables the in-app updater. MeteorAgent reads release notes and integrity metadata from `latest.json`, downloads the exact versioned tarball, verifies its declared size and SHA-256, creates a local rollback package, then replaces and restarts the service. Account credentials, sessions, plugin settings, project files, and browser drafts live outside the application package and are not replaced.
 

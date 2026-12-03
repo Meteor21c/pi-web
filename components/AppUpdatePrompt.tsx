@@ -1,13 +1,25 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useI18n } from "@/hooks/useI18n";
-import type { AppUpdateInstallStatus, AppUpdateResponse } from "@/lib/api-types";
+import type { AppUpdateResponse } from "@/lib/api-types";
 import { MANUAL_APP_UPDATE_RESULT_EVENT } from "@/lib/app-update-browser";
+import type { DesktopUpdateInstallStatus } from "@/lib/desktop-bridge";
 
 const SNOOZE_KEY = "magent-update-snooze";
 const SNOOZE_MS = 24 * 60 * 60 * 1000;
 const UPDATE_CHECK_INTERVAL_MS = 30 * 60 * 1000;
+const subscribeToDesktopBridge = () => () => {};
+const hasDesktopUpdater = () => Boolean(window.piDesktop?.getDesktopUpdateStatus && window.piDesktop.startDesktopUpdate);
+const DESKTOP_ERRORS = {
+  busy: "appUpdate.desktopBusy",
+  stale: "appUpdate.desktopStale",
+  network: "appUpdate.desktopNetworkError",
+  integrity: "appUpdate.desktopIntegrityError",
+  install: "appUpdate.desktopFailed",
+  "rolled-back": "appUpdate.desktopRolledBack",
+  unavailable: "appUpdate.desktopUnavailable",
+} as const;
 
 function readSnooze(version: string): boolean {
   try {
@@ -28,9 +40,14 @@ export function AppUpdatePrompt() {
   const { t, locale } = useI18n();
   const [update, setUpdate] = useState<AppUpdateResponse | null>(null);
   const [open, setOpen] = useState(false);
-  const [status, setStatus] = useState<AppUpdateInstallStatus | null>(null);
+  const [status, setStatus] = useState<DesktopUpdateInstallStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const installing = Boolean(status && status.phase !== "idle" && status.phase !== "error");
+  const [starting, setStarting] = useState(false);
+  const startingRef = useRef(false);
+  const updateAttemptRef = useRef(0);
+  const hasNativeUpdater = useSyncExternalStore(subscribeToDesktopBridge, hasDesktopUpdater, () => false);
+  const nativeUpdate = Boolean(update?.desktop && update.automaticUpdateSupported && hasNativeUpdater);
+  const installing = starting || Boolean(status && status.phase !== "idle" && status.phase !== "error");
   const installingRef = useRef(false);
 
   useEffect(() => {
@@ -104,26 +121,33 @@ export function AppUpdatePrompt() {
   }, []);
 
   const loadInstallStatus = useCallback(async () => {
+    const attempt = updateAttemptRef.current;
+    if (startingRef.current) return;
     try {
-      const response = await fetch("/api/app-update/install", { cache: "no-store" });
-      if (!response.ok) return;
-      const next = await response.json() as AppUpdateInstallStatus;
-      setStatus((current) => current?.phase === "preparing-restart" && next.phase === "idle" ? current : next);
-      if (next.phase === "error" && next.message) setError(next.message);
+      let next: DesktopUpdateInstallStatus | undefined;
+      if (nativeUpdate) {
+        next = await window.piDesktop?.getDesktopUpdateStatus?.();
+      } else {
+        const response = await fetch("/api/app-update/install", { cache: "no-store" });
+        if (response.ok) next = await response.json() as DesktopUpdateInstallStatus;
+      }
+      if (!next || attempt !== updateAttemptRef.current || startingRef.current) return;
+      setStatus((current) => !nativeUpdate && current?.phase === "preparing-restart" && next.phase === "idle" ? current : next);
+      if (!nativeUpdate && next.phase === "error" && next.message) setError(next.message);
     } catch {
       // A short disconnect is expected while the independent updater restarts the service.
     }
-  }, []);
+  }, [nativeUpdate]);
 
   useEffect(() => {
-    if (!open || !update?.automaticUpdateSupported) return;
+    if (!open || (update?.desktop ? !nativeUpdate : !update?.automaticUpdateSupported)) return;
     void loadInstallStatus();
     const timer = setInterval(() => void loadInstallStatus(), installing ? 500 : 2_500);
     return () => clearInterval(timer);
-  }, [installing, loadInstallStatus, open, update?.automaticUpdateSupported]);
+  }, [installing, loadInstallStatus, nativeUpdate, open, update?.automaticUpdateSupported, update?.desktop]);
 
   useEffect(() => {
-    if (status?.phase !== "preparing-restart" || !update) return;
+    if (nativeUpdate || status?.phase !== "preparing-restart" || !update) return;
     let stopped = false;
     let sawDisconnect = false;
     let attempts = 0;
@@ -148,12 +172,21 @@ export function AppUpdatePrompt() {
       stopped = true;
       clearTimeout(timer);
     };
-  }, [status?.phase, t, update]);
+  }, [nativeUpdate, status?.phase, t, update]);
 
   const startUpdate = async () => {
-    if (!update || installing) return;
+    if (!update || installing || startingRef.current) return;
+    updateAttemptRef.current += 1;
+    startingRef.current = true;
+    setStarting(true);
     setError(null);
     try {
+      if (nativeUpdate) {
+        const result = await window.piDesktop?.startDesktopUpdate?.(update.latestVersion);
+        if (!result) throw new Error(t("appUpdate.desktopUnavailable"));
+        setStatus(result);
+        return;
+      }
       const latestResponse = await fetch("/api/app-update?refresh=1", { cache: "no-store" });
       if (latestResponse.ok) {
         const latest = await latestResponse.json() as AppUpdateResponse;
@@ -168,12 +201,14 @@ export function AppUpdatePrompt() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ version: update.latestVersion }),
       });
-      const result = await response.json() as AppUpdateInstallStatus & { error?: string };
+      const result = await response.json() as DesktopUpdateInstallStatus & { error?: string };
       if (!response.ok || result.error) throw new Error(result.error ?? `HTTP ${response.status}`);
       setStatus(result);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-      await loadInstallStatus().catch(() => {});
+      setError(nativeUpdate ? t("appUpdate.desktopFailed") : cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      startingRef.current = false;
+      setStarting(false);
     }
   };
 
@@ -191,9 +226,22 @@ export function AppUpdatePrompt() {
   }, [status?.downloadedBytes, status?.totalBytes]);
 
   if (!open || !update) return null;
-  const downloadSize = formatBytes(update.downloadBytes, locale);
   const runningCount = status?.runningSessionIds.length ?? 0;
-  const automatic = update.automaticUpdateSupported && status?.automaticUpdateSupported !== false;
+  const automatic = (update.desktop ? nativeUpdate : update.automaticUpdateSupported) && status?.automaticUpdateSupported !== false;
+  const needsInstaller = nativeUpdate && status?.phase === "error" && status.errorCode === "unavailable";
+  const downloadSize = formatBytes(nativeUpdate ? status?.totalBytes : update.downloadBytes, locale);
+  const desktopError = nativeUpdate && status?.phase === "error"
+    ? t((status.errorCode && DESKTOP_ERRORS[status.errorCode]) || "appUpdate.desktopFailed")
+    : null;
+  const visibleError = starting ? null : error ?? desktopError;
+  let progressLabel = (!nativeUpdate && status?.message) || t("appUpdate.preparing");
+  if (nativeUpdate && status?.phase === "downloading") {
+    progressLabel = t(status.downloadKind === "patch" ? "appUpdate.downloadingPatch" : "appUpdate.downloadingFull");
+  } else if (nativeUpdate && status?.phase === "verifying") {
+    progressLabel = t("appUpdate.verifyingDesktop");
+  } else if (nativeUpdate && status?.phase === "preparing-restart") {
+    progressLabel = t("appUpdate.restartingDesktop");
+  }
 
   return (
     <div
@@ -219,26 +267,26 @@ export function AppUpdatePrompt() {
             {(update.releaseNotes.length ? update.releaseNotes : [t("appUpdate.defaultNote")]).map((note, index) => <li key={`${index}:${note}`}>{note}</li>)}
           </ul>
           <div style={{ marginTop: 14, padding: "10px 12px", borderRadius: 8, background: "var(--bg)", color: "var(--text-muted)", fontSize: 11, lineHeight: 1.55 }}>
-            {t(update.desktop ? "appUpdate.desktopInstall" : "appUpdate.dataSafe")}
+            {t(update.desktop && (!automatic || needsInstaller) ? "appUpdate.desktopInstall" : "appUpdate.dataSafe")}
           </div>
           {runningCount > 0 && <div role="status" style={{ marginTop: 10, color: "#d97706", fontSize: 12 }}>{t("appUpdate.runningTasks", { count: runningCount })}</div>}
           {installing && (
             <div style={{ marginTop: 14 }}>
               <div style={{ display: "flex", justifyContent: "space-between", gap: 10, marginBottom: 6, color: "var(--text-muted)", fontSize: 11 }}>
-                <span>{status?.message || t("appUpdate.preparing")}</span><span>{status?.phase === "downloading" ? `${progress}%` : ""}</span>
+                <span role="status">{progressLabel}</span><span>{status?.phase === "downloading" && status.totalBytes ? `${progress}%` : ""}</span>
               </div>
-              <div style={{ height: 6, overflow: "hidden", borderRadius: 999, background: "var(--border)" }}>
+              <div role="progressbar" aria-label={progressLabel} aria-valuenow={status?.phase === "downloading" && status.totalBytes ? progress : undefined} style={{ height: 6, overflow: "hidden", borderRadius: 999, background: "var(--border)" }}>
                 <div style={{ width: status?.phase === "downloading" ? `${Math.max(3, progress)}%` : "100%", height: "100%", borderRadius: 999, background: "var(--accent)", transition: "width 180ms ease", animation: status?.phase === "preparing-restart" ? "pulse 1.2s ease-in-out infinite" : undefined }} />
               </div>
             </div>
           )}
-          {error && <div role="alert" style={{ marginTop: 10, color: "#ef4444", fontSize: 12, lineHeight: 1.5 }}>{error}</div>}
+          {visibleError && <div role="alert" style={{ marginTop: 10, color: "#ef4444", fontSize: 12, lineHeight: 1.5 }}>{visibleError}</div>}
         </div>
         <div style={{ display: "flex", justifyContent: "flex-end", gap: 9, padding: "12px 22px", borderTop: "1px solid var(--border)" }}>
           <button type="button" onClick={snooze} disabled={installing} style={{ height: 34, padding: "0 14px", border: "1px solid var(--border)", borderRadius: 7, background: "transparent", color: "var(--text-muted)", cursor: installing ? "not-allowed" : "pointer" }}>{t("appUpdate.later")}</button>
-          {automatic ? (
+          {automatic && !needsInstaller ? (
             <button type="button" onClick={() => void startUpdate()} disabled={installing || runningCount > 0} style={{ height: 34, padding: "0 16px", border: "1px solid var(--accent)", borderRadius: 7, background: "var(--accent)", color: "var(--accent-contrast)", opacity: installing || runningCount > 0 ? 0.6 : 1, cursor: installing || runningCount > 0 ? "not-allowed" : "pointer", fontWeight: 650 }}>
-              {installing ? t("appUpdate.updating") : t("appUpdate.updateNow")}
+              {installing ? t("appUpdate.updating") : t(nativeUpdate ? "appUpdate.updateAndRestart" : "appUpdate.updateNow")}
             </button>
           ) : (
             <a href={update.releaseUrl} target="_blank" rel="noopener noreferrer" style={{ minHeight: 34, padding: "0 16px", display: "inline-flex", alignItems: "center", borderRadius: 7, background: "var(--accent)", color: "var(--accent-contrast)", textDecoration: "none", fontWeight: 650 }}>{t(update.desktop ? "appUpdate.desktopDownload" : "appUpdate.download")}</a>

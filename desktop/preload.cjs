@@ -8,4 +8,6 @@ contextBridge.exposeInMainWorld("piDesktop", {
   getSessionStorage: () => ipcRenderer.invoke("magent:session-storage"),
   chooseSessionStorage: () => ipcRenderer.invoke("magent:choose-session-storage"),
   cancelSessionStorage: () => ipcRenderer.invoke("magent:cancel-session-storage"),
+  getDesktopUpdateStatus: () => ipcRenderer.invoke("magent:desktop-update-status"),
+  startDesktopUpdate: (version) => ipcRenderer.invoke("magent:desktop-update-start", version),
 });

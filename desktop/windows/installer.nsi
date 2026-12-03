@@ -1,13 +1,16 @@
 Unicode true
 RequestExecutionLevel user
 ManifestLongPathAware true
-SetCompressor /SOLID lzma
+; Per-file compression preserves unchanged blocks across releases for patches.
+SetCompressor lzma
 
 !include "MUI2.nsh"
 !include "WinVer.nsh"
 !include "x64.nsh"
+!include "FileFunc.nsh"
 
 !define APP_INSTALL_KEY "Software\MeteorAgent\DesktopBeta"
+Var StageOnly
 
 Name "MeteorAgent Beta"
 OutFile "${APP_INSTALLER}"
@@ -45,6 +48,18 @@ Function .onInit
     MessageBox MB_OK|MB_ICONSTOP "$(UnsupportedWindows)" /SD IDOK
     Abort
   ${EndIf}
+  StrCpy $StageOnly "0"
+  ${GetParameters} $R0
+  ${GetOptions} "$R0" "/METEORAGENTSTAGE=" $R1
+  ${If} $R1 == "1"
+    IfSilent 0 invalidStage
+    IfFileExists "$INSTDIR\.meteoragent-stage" 0 invalidStage
+    StrCpy $StageOnly "1"
+  ${EndIf}
+  Return
+  invalidStage:
+    SetErrorLevel 1
+    Quit
 FunctionEnd
 
 Function CheckInstallDirectory
@@ -70,6 +85,11 @@ Section "MeteorAgent Beta"
   IfErrors failed
   File /r /x "*.pdb" "${APP_STAGE}/*"
   IfErrors failed
+  ${If} $StageOnly == "1"
+    Delete "$INSTDIR\.meteoragent-stage"
+    IfErrors failed
+    Goto done
+  ${EndIf}
   CreateShortCut "$DESKTOP\MeteorAgent Beta.lnk" "$INSTDIR\MeteorAgent Beta.exe"
   CreateShortCut "$SMPROGRAMS\MeteorAgent Beta.lnk" "$INSTDIR\MeteorAgent Beta.exe"
   IfErrors failed
@@ -77,6 +97,7 @@ Section "MeteorAgent Beta"
   IfErrors failed
   Goto done
   failed:
+    SetErrorLevel 1
     MessageBox MB_OK|MB_ICONSTOP "$(InstallFailed)" /SD IDOK
     Abort
   done:

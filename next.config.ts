@@ -15,6 +15,8 @@ const nextConfig: NextConfig = {
   // Disable the Next.js dev-tools indicator bubble (left-bottom "N" button).
   // It is dev-only UI from the framework itself and has no i18n coverage.
   devIndicators: false,
+  // Keep generated route cache files outside the installed desktop package.
+  ...(process.env.METEORAGENT_DESKTOP_PLATFORM ? { experimental: { isrFlushToDisk: false } } : {}),
   outputFileTracingRoot: configDir,
   serverExternalPackages: [
     "node-pty",

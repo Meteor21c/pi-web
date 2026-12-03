@@ -16,10 +16,11 @@ test("desktop checks use the desktop channel and the matching native installer",
   const jiti = createJiti(import.meta.url, { alias: { "@": process.cwd() } });
   const previous = process.env.METEORAGENT_DESKTOP_PLATFORM;
   const originalFetch = globalThis.fetch;
+  let native = false;
   process.env.METEORAGENT_DESKTOP_PLATFORM = "windows-x64";
   globalThis.fetch = async (url) => {
     assert.equal(url, "https://dl.meteor21c.fun/desktop/latest.json");
-    return Response.json({ version: "9.1.4", installers: {
+    return Response.json({ version: "9.1.4", ...(native ? { desktopUpdaterProtocol: 1 } : {}), installers: {
       "windows-x64": { artifact: "MeteorAgent-Desktop-Beta-9.1.4-Windows-x64-Setup.exe", bytes: 80_000_000, sha256: "a".repeat(64) },
     } });
   };
@@ -33,6 +34,9 @@ test("desktop checks use the desktop channel and the matching native installer",
     assert.equal(status.desktop, true);
     assert.equal(status.automaticUpdateSupported, false);
     assert.equal(status.releaseUrl, "https://dl.meteor21c.fun/desktop/9.1.4/MeteorAgent-Desktop-Beta-9.1.4-Windows-x64-Setup.exe");
+    native = true;
+    const current = await GET(new Request("http://localhost/api/app-update?refresh=1"));
+    assert.equal((await current.json()).automaticUpdateSupported, true);
   } finally {
     globalThis.fetch = originalFetch;
     if (previous === undefined) delete process.env.METEORAGENT_DESKTOP_PLATFORM;

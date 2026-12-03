@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
 
 const source = await readFile(new URL("./AppUpdatePrompt.tsx", import.meta.url), "utf8");
 
@@ -34,4 +35,41 @@ test("the update prompt describes preserved data and blocks active-task updates"
   assert.match(source, /appUpdate\.dataSafe/);
   assert.match(source, /runningCount > 0/);
   assert.match(source, /disabled=\{installing \|\| runningCount > 0\}/);
+});
+
+test("desktop updates use the native bridge only for supported target versions", () => {
+  assert.match(source, /update\?\.desktop && update\.automaticUpdateSupported && hasNativeUpdater/);
+  assert.match(source, /getDesktopUpdateStatus\?\.\(\)/);
+  assert.match(source, /startDesktopUpdate\?\.\(update\.latestVersion\)/);
+  assert.match(source, /if \(nativeUpdate \|\| status\?\.phase !== "preparing-restart"/);
+  assert.match(source, /appUpdate\.updateAndRestart/);
+  assert.match(source, /appUpdate\.desktopDownload/);
+});
+
+test("the desktop preload forwards only the target version when requesting an update", async () => {
+  const preload = await readFile(new URL("../desktop/preload.cjs", import.meta.url), "utf8");
+  const calls = [];
+  let bridge;
+  runInNewContext(preload, {
+    require: () => ({
+      contextBridge: {
+        exposeInMainWorld(name, api) {
+          assert.equal(name, "piDesktop");
+          bridge = api;
+        },
+      },
+      ipcRenderer: {
+        invoke: (...args) => {
+          calls.push(args);
+          return Promise.resolve({});
+        },
+      },
+    }),
+  });
+  await bridge.getDesktopUpdateStatus();
+  await bridge.startDesktopUpdate("0.1.33");
+  assert.deepEqual(calls, [
+    ["magent:desktop-update-status"],
+    ["magent:desktop-update-start", "0.1.33"],
+  ]);
 });

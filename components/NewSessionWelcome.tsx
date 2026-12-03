@@ -1,10 +1,11 @@
 "use client";
 
-import { useEffect, useState, type RefObject } from "react";
+import { useEffect, useState, type CSSProperties, type RefObject } from "react";
 import Image from "next/image";
 import { useI18n } from "@/hooks/useI18n";
 import { useRelaySession } from "@/hooks/useRelaySession";
 import type { AppUpdateResponse } from "@/lib/api-types";
+import { announceManualAppUpdateResult } from "@/lib/app-update-browser";
 import type { ChatInputHandle } from "./ChatInput";
 
 type WeatherInfo = { text: string; tempC: number };
@@ -12,6 +13,19 @@ type WeatherInfo = { text: string; tempC: number };
 const WEATHER_CACHE_KEY = "pi-web:welcome-weather";
 const WEATHER_CACHE_TTL_MS = 30 * 60 * 1000;
 const TIP_ROTATE_MS = 4500;
+const updateBadgeStyle: CSSProperties = {
+  display: "inline-flex",
+  alignItems: "center",
+  gap: 3,
+  fontSize: 11,
+  fontWeight: 600,
+  color: "var(--accent)",
+  background: "color-mix(in srgb, var(--accent) 10%, transparent)",
+  borderRadius: 999,
+  padding: "3px 10px",
+  textDecoration: "none",
+  whiteSpace: "nowrap",
+};
 
 async function fetchWeather(): Promise<WeatherInfo | null> {
   try {
@@ -132,25 +146,23 @@ export function NewSessionWelcome({ isMobile, chatInputRef }: { isMobile: boolea
           <div style={{ display: "flex", alignItems: "center", gap: isMobile ? 8 : 12, minWidth: 0 }}>
             <Image className="ui-welcome-logo" src="/icons/meteoragent-touch.png" width={40} height={40} alt="" priority style={{ flexShrink: 0, borderRadius: 10 }} />
             <span style={{ fontSize: 26, color: "var(--text)", fontWeight: 700, letterSpacing: "-0.02em", whiteSpace: "nowrap" }}>MeteorAgent</span>
-            {update && (
+            {update?.desktop && (
+              <button
+                type="button"
+                onClick={() => announceManualAppUpdateResult(update)}
+                title={t("appUpdate.releaseNotes", { version: update.latestVersion })}
+                style={{ ...updateBadgeStyle, border: 0, cursor: "pointer" }}
+              >
+                v{update.latestVersion}
+              </button>
+            )}
+            {update && !update.desktop && (
               <a
                 href={update.releaseUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 title={t("appUpdate.releaseNotes", { version: update.latestVersion })}
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 3,
-                  fontSize: 11,
-                  fontWeight: 600,
-                  color: "var(--accent)",
-                  background: "color-mix(in srgb, var(--accent) 10%, transparent)",
-                  borderRadius: 999,
-                  padding: "3px 10px",
-                  textDecoration: "none",
-                  whiteSpace: "nowrap",
-                }}
+                style={updateBadgeStyle}
               >
                 v{update.latestVersion}
                 <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">

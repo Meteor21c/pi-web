@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import type { AppUpdateResponse } from "@/lib/api-types";
-import { getMeteorAgentReleaseUrl, isNewerStableVersion, parseAppUpdateManifest, parseDesktopUpdateManifest } from "@/lib/app-update";
+import { desktopManifestUrl, getMeteorAgentReleaseUrl, isNewerStableVersion, parseAppUpdateManifest, parseDesktopUpdateManifest } from "@/lib/app-update";
 import { automaticAppUpdateSupported } from "@/lib/app-update-manager";
 import packageJson from "@/package.json";
 
@@ -8,7 +8,6 @@ export const dynamic = "force-dynamic";
 
 const CURRENT_VERSION = process.env.NEXT_PUBLIC_APP_VERSION ?? packageJson.version;
 const NPM_LATEST_URL = "https://dl.meteor21c.fun/webagent/latest.json";
-const DESKTOP_LATEST_URL = "https://dl.meteor21c.fun/desktop/latest.json";
 const CACHE_TTL_MS = 30 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 5_000;
 const SKIP_VERSION_CHECK = process.env.PI_WEB_SKIP_VERSION_CHECK === "1";
@@ -30,7 +29,7 @@ function getCache(): AppUpdateCache {
 async function fetchLatestVersion(): Promise<AppUpdateResponse> {
   const platform = process.env.METEORAGENT_DESKTOP_PLATFORM;
   const desktop = platform === "macos-arm64" || platform === "windows-x64";
-  const response = await fetch(desktop ? DESKTOP_LATEST_URL : NPM_LATEST_URL, {
+  const response = await fetch(desktop ? desktopManifestUrl : NPM_LATEST_URL, {
     cache: "no-store",
     headers: { Accept: "application/json" },
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
@@ -52,7 +51,7 @@ async function fetchLatestVersion(): Promise<AppUpdateResponse> {
     releaseNotes: manifest.releaseNotes,
     downloadBytes: manifest.bytes,
     publishedAt: manifest.publishedAt,
-    automaticUpdateSupported: !desktop && automaticAppUpdateSupported(),
+    automaticUpdateSupported: "automatic" in manifest ? manifest.automatic : automaticAppUpdateSupported(),
     ...(desktop ? { desktop: true } : {}),
   };
 }

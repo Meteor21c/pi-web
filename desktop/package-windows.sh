@@ -130,7 +130,8 @@ cp "$desktop_dir/windows/tools/"{package.json,package-lock.json} "$stage/tools/"
 cp "$desktop_dir/windows/brand-exe.mjs" "$stage/tools/"
 "$node_bin" "$stage/tools/brand-exe.mjs" "$app/electron.exe" "$icon" "$app/MeteorAgent Beta.exe" "$agent_version"
 mv "$app/electron.exe" "$stage/electron.exe"
-cp "$desktop_dir/main.cjs" "$desktop_dir/preload.cjs" "$desktop_dir/server.cjs" "$desktop_dir/session-storage.cjs" "$desktop_dir/assets/magent-desktop.png" "$resources/app/"
+cp "$desktop_dir/"{main,preload,server,session-storage,update-apply,update-manager,update-manifest,update-patch}.cjs \
+  "$desktop_dir/assets/magent-desktop.png" "$resources/app/"
 python3 - "$resources/app/package.json" "$agent_version" <<'PY'
 import json
 import sys
@@ -145,6 +146,17 @@ Path(path).write_text(json.dumps({
 }, indent=2) + "\n", encoding="utf-8")
 PY
 
+python3 - "$app" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+app = Path(sys.argv[1])
+entries = sorted(entry.relative_to(app).as_posix() for entry in app.rglob("*")
+                 if entry.is_file() and entry.suffix.lower() != ".pdb")
+(app / "meteoragent-install-files.json").write_text(json.dumps(entries) + "\n", encoding="utf-8")
+PY
+
 mkdir -p "$output_root"
 output_root=$(cd "$output_root" && pwd)
 output=$(mktemp -d "$output_root/desktop-beta-windows.$agent_version.XXXXXXXX")
@@ -154,4 +166,5 @@ echo "Creating an offline Windows installer…"
   "-DAPP_VERSION=$agent_version" "-DAPP_INSTALLER=$setup" "$desktop_dir/windows/installer.nsi"
 cp "$desktop_dir/windows/安装说明.md" "$output/安装说明.md"
 (cd "$output" && shasum -a 256 "$(basename "$setup")" 安装说明.md > SHA256SUMS)
+printf '1\n' > "$output/desktop-updater-protocol.txt"
 printf 'Installer: %s\n' "$setup"
