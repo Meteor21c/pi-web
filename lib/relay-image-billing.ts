@@ -77,10 +77,11 @@ export function parseRelayImageBillingCandidate(
   const details = asRecord(message.details);
   if (!details || typeof details.model !== "string" || typeof details.provider !== "string") return null;
   const detailImageCount = Array.isArray(details.images) ? details.images.length : 0;
+  const reportedImageCount = details.truncated === true ? positiveInteger(details.totalImages) ?? 0 : 0;
   const contentImageCount = Array.isArray(message.content)
     ? message.content.filter((block) => block.type === "image").length
     : 0;
-  const imageCount = Math.max(detailImageCount, contentImageCount);
+  const imageCount = Math.max(detailImageCount, contentImageCount, reportedImageCount);
   if (imageCount === 0) return null;
   const resolved = imageModelForResult(details.provider, details.model, groups);
   if (!resolved) return null;

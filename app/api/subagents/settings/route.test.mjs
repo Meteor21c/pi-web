@@ -58,10 +58,16 @@ test("settings route validates mutations", async () => {
 });
 
 test("settings route validates and persists concurrency", async () => {
-  let response = await PUT(request({ maxConcurrent: 2 }));
+  let response = await PUT(request({ maxConcurrent: 20 }));
   assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { enabled: false, maxConcurrent: 2 });
-  response = await PUT(request({ maxConcurrent: 0 }));
-  assert.equal(response.status, 400);
-  assert.match((await response.json()).error, /between 1 and 32/);
+  assert.deepEqual(await response.json(), { enabled: false, maxConcurrent: 20 });
+
+  for (const maxConcurrent of [0, 21]) {
+    response = await PUT(request({ maxConcurrent }));
+    assert.equal(response.status, 400);
+    assert.match((await response.json()).error, /between 1 and 20/);
+  }
+
+  response = await GET();
+  assert.deepEqual(await response.json(), { enabled: false, maxConcurrent: 20 });
 });

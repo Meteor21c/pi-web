@@ -9,9 +9,17 @@ test("renders temporary notices once at the top right of the chat column", () =>
   const noticeShelfUsages = source.match(/<NoticeShelf notices=\{notices\}/g) ?? [];
 
   assert.equal(noticeShelfUsages.length, 1);
+  const noticeContainer = source.match(
+    /<div\s+className="chat-column-inset"\s+style=\{\{([^}]+)\}\}\s*>\s*<NoticeShelf notices=\{notices\} floating onPauseChange=\{setNoticePaused\} \/>/,
+  );
+  assert.ok(noticeContainer);
+  assert.match(noticeContainer[1], /position: "absolute"/);
+  assert.match(noticeContainer[1], /top: 12/);
+  assert.match(noticeContainer[1], /right: showMinimapRail \? CHAT_MINIMAP_WIDTH : 0/);
+  assert.match(noticeContainer[1], /justifyContent: "flex-end"/);
   assert.match(
     source,
-    /position: "absolute",\s*top: 12,\s*left: 0,\s*right: isMobile \? 0 : CHAT_MINIMAP_WIDTH,[\s\S]*?justifyContent: "flex-end",[\s\S]*?<NoticeShelf notices=\{notices\} floating onPauseChange=\{setNoticePaused\} \/>/,
+    /\{showMinimapRail && \(pendingScrollRestore \? [\s\S]*?<ChatMinimap\b/,
   );
 });
 

@@ -1,7 +1,7 @@
 import { getCurrentSystemMessage, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import { createAgentSessionFromServices, createAgentSessionServices, defineTool, getAgentDir, initTheme, SessionManager, SettingsManager, Theme } from "@earendil-works/pi-coding-agent";
-import { createSessionStorageDirectory } from "./session-storage";
+import { createSessionStorageDirectory, openStoredSession } from "./session-storage";
 import { projectSessionReferences } from "./session-reference";
 import { Type } from "typebox";
 import { KeybindingsManager as TuiKeybindingsManager, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
@@ -3221,7 +3221,7 @@ export async function setRpcSessionTools(
 
   if (!existing?.isAlive()) {
     if (!sessionFile) throw new Error("Session not found");
-    const manager = SessionManager.open(sessionFile, undefined);
+    const manager = openStoredSession(sessionFile);
     if (toolNames.length && restrictProjectWorkspace(projectId, manager.getCwd())) {
       throw new Error("请先把会话的工作文件夹加入项目，再启用本机工具。");
     }
@@ -3421,7 +3421,7 @@ export async function startRpcSession(
 
   let sessionManager: SessionManager;
   if (sessionFile) {
-    sessionManager = SessionManager.open(sessionFile, undefined);
+    sessionManager = openStoredSession(sessionFile);
   } else {
     if (!cwd) throw new Error("cwd is required for a new session");
     sessionManager = SessionManager.create(cwd, createSessionStorageDirectory(cwd));

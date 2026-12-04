@@ -86,11 +86,17 @@ test("groups chat display controls together without row backgrounds", () => {
 
   assert.doesNotMatch(appearanceSection, /settings-chat-content/);
   assert.match(chatSection, /className="settings-chat-options"/);
-  assert.equal((chatSection.match(/className="settings-chat-option(?: |")/g) ?? []).length, 3);
-  assert.equal((chatSection.match(/<ConfigSwitch/g) ?? []).length, 2);
-  for (const key of ["chatContentWidth", "chatContentFontSize", "quoteSelection"]) {
-    assert.match(chatSection, new RegExp(`t\\("settings\\.${key}"\\)`));
+  for (const [id, label, value, update] of [
+    ["settings-chat-content-width", "chatContentWidth", "chatContentWidth", "setChatContentWidth"],
+    ["settings-chat-content-font-size", "chatContentFontSize", "fontSize", "setFontSize"],
+  ]) {
+    assert.match(chatSection, new RegExp(`<label htmlFor="${id}">\\{t\\("settings\\.${label}"\\)\\}`));
+    const slider = chatSection.match(new RegExp(`<input\\s+id="${id}"[^>]*?type="range"[\\s\\S]*?/>`));
+    assert.ok(slider, `Missing the ${id} slider`);
+    assert.match(slider[0], new RegExp(`value=\\{${value}\\}`));
+    assert.match(slider[0], new RegExp(`${update}\\(Number\\(event\\.target\\.value\\)\\)`));
   }
+  assert.match(chatSection, /<ConfigSwitch\s+checked=\{quoteSelectionEnabled\}\s+label=\{t\("settings\.quoteSelection"\)\}\s+onChange=\{onQuoteSelectionChange\}/);
   assert.doesNotMatch(panelSource, /ThinkingIcon|settings-thinking-/);
   const chatOptionStyles = cssSource.match(/\.settings-chat-option \{[\s\S]*?\}/)?.[0] ?? "";
   assert.match(chatOptionStyles, /font-size: 12px/);

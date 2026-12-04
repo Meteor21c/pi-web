@@ -433,11 +433,20 @@ test("reconnects active shell output to its streaming tool call", () => {
   );
 
   assert.match(updateSource, /name === "bash" \|\| name === "powershell"/);
-  assert.match(updateSource, /setActiveToolResults/);
-  assert.match(updateSource, /content,/);
+  assert.match(updateSource, /setActiveToolResults[\s\S]*?next\.set\(id, \{[^}]*toolCallId: id,[^}]*content,/);
   assert.match(endSource, /setActiveToolResults[\s\S]*next\.delete\(id\)/);
   assert.match(chatWindowSource, /const map = new Map\(activeToolResults\)/);
-  assert.match(chatWindowSource, /<MessageView message=\{streamState\.streamingMessage as AgentMessage\} toolResults=\{toolResultsMap\}/);
+  assert.match(chatWindowSource, /const timelineMessages:[\s\S]*?\? \[\.\.\.messages, streamState\.streamingMessage as AgentMessage\]/);
+  const renderMessage = chatWindowSource.slice(
+    chatWindowSource.indexOf("const renderMessage ="),
+    chatWindowSource.indexOf("const rendered: ReactNode[]"),
+  );
+  assert.match(renderMessage, /const msg = options\.messageOverride \?\? timelineMessages\[idx\]/);
+  const messageView = renderMessage.match(/<MessageView\b[\s\S]*?\/>/);
+  assert.ok(messageView);
+  assert.match(messageView[0], /\bmessage=\{msg\}/);
+  assert.match(messageView[0], /\btoolResults=\{toolResultsMap\}/);
+  assert.match(chatWindowSource, /processViews\.push\(renderMessage\(messageIdx, \{[^}]*blockIndices: segment\.blockIndices/);
 });
 
 test("plays the enabled sound once for each extension dialog", () => {
@@ -460,8 +469,8 @@ test("suppresses sounds and browser attention for the active subagent session", 
     appShellSource.indexOf("  const handleAutoName = useCallback"),
   );
 
-  assert.match(chatWindowSource, /completionNotificationsEnabled = session\?\.relation\?\.kind !== "subagent"/);
-  assert.match(chatWindowSource, /completionNotificationsEnabled && soundEnabledRef\.current/);
+  assert.match(chatWindowSource, /completionNotificationsEnabled = !previewOnly && session\?\.relation\?\.kind !== "subagent"/);
+  assert.match(chatWindowSource, /completionNotificationsEnabled && !sidePanel && soundEnabledRef\.current/);
   assert.match(chatWindowSource, /!completionNotificationsEnabled[\s\S]*?!extensionDialog/);
   assert.match(completionSource, /selectedSession\?\.relation\?\.kind === "subagent"\) return/);
   assert.match(attentionSource, /selectedSession\?\.relation\?\.kind === "subagent"\) return/);
@@ -601,7 +610,7 @@ test("keeps prompt anchor measurement outside the React update cycle", () => {
   assert.match(anchorLifecycleEffectSource, /promptAnchorMeasureFrameRef\.current = requestAnimationFrame\(\(\) => \{\s*promptAnchorMeasureFrameRef\.current = null;\s*updatePromptAnchorSpacer\(\)/);
   assert.match(anchorLifecycleEffectSource, /disposed = true;[\s\S]*?promptAnchorUpdateRef\.current === updatePromptAnchorSpacer[\s\S]*?cancelAnimationFrame\(promptAnchorMeasureFrameRef\.current\)/);
   assert.match(anchorSyncEffectSource, /promptAnchorUpdateRef\.current\?\.\(\);\s*\}, \[streamState\.streamingMessage\]\)/);
-  assert.match(chatWindowSource, /<div ref=\{messageContentRef\}[^>]*style=\{\{/);
+  assert.match(chatWindowSource, /<div\b[^>]*ref=\{messageContentRef\}[^>]*className="chat-reading-column"[^>]*>/);
 });
 
 test("uses the prompt anchor as the only trailing message spacer", () => {

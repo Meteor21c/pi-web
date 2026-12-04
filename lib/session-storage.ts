@@ -1,6 +1,6 @@
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, SessionManager } from "@earendil-works/pi-coding-agent";
 import { existsSync } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 function getDesktopSessionStorageRoot(): string | undefined {
   const platform = process.env.METEORAGENT_DESKTOP_PLATFORM;
@@ -21,6 +21,12 @@ export function createSessionStorageDirectory(cwd: string): string | undefined {
   if (!existsSync(root)) throw new Error("The selected chat history folder is unavailable");
   const encoded = resolve(cwd).replace(/^[/\\]/, "").replace(/[/\\:]/g, "-");
   return join(root, `--${encoded}--`);
+}
+
+/** Reopened chats keep new branches beside their history, including after a move. */
+export function openStoredSession(filePath: string): SessionManager {
+  const path = resolve(filePath);
+  return SessionManager.open(path, dirname(path));
 }
 
 /** Old JSONL headers keep their original branch paths after a storage move. */

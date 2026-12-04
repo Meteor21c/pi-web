@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { Script } from "node:vm";
+import { createJiti } from "jiti";
 import ts from "typescript";
+
+const { withProjectQuery } = await createJiti(import.meta.url).import("../lib/file-paths.ts");
 
 const source = ts.createSourceFile(
   "useAgentSession.ts",
@@ -18,27 +21,40 @@ function visit(node) {
 visit(source);
 const loader = nodes.find((node) => ts.isVariableDeclaration(node) && node.name.getText(source) === "loadModels");
 const schedule = nodes.find((node) => ts.isVariableDeclaration(node) && node.name.getText(source) === "MODELS_RETRY_DELAYS_MS");
-const effect = nodes.find((node) => ts.isCallExpression(node)
-  && node.expression.getText(source) === "useEffect"
-  && node.arguments[1]?.getText(source) === "[loadModels, modelsRefreshKey]");
-const retry = effect.arguments[0].body.statements.find(ts.isExpressionStatement).expression;
+const effect = nodes.find((node) => {
+  if (!ts.isCallExpression(node) || node.expression.getText(source) !== "useEffect") return false;
+  const dependencies = node.arguments[1];
+  return dependencies && ts.isArrayLiteralExpression(dependencies)
+    && ["loadModels", "modelsRefreshKey"].every((name) => dependencies.elements.some(
+      (element) => ts.isIdentifier(element) && element.text === name,
+    ));
+});
+assert.ok(loader && schedule, "model loader and retry schedule must be defined");
+assert.ok(effect, "model loading must refresh when the catalog dependencies change");
+const effectCallback = effect.arguments[0];
+const retry = effectCallback.body.statements.find(ts.isExpressionStatement);
+assert.ok(retry, "model loading must start the retry loop");
 function script(text) {
   return new Script(ts.transpileModule(text, { compilerOptions: { target: ts.ScriptTarget.ESNext } }).outputText);
 }
 const loadScript = script(`(${loader.initializer.arguments[0].getText(source)})`);
-const retryScript = script(retry.getText(source));
+const retryScript = script(retry.expression.getText(source));
+const effectScript = script(`(${effectCallback.getText(source)})`);
 
-function setup(fetchImpl) {
+function setup(fetchImpl, options = {}) {
   const writes = [];
   const delays = [];
   const context = {
     Error, DOMException,
     controller: new AbortController(),
     newSessionCwd: "/project", session: null, isNew: true,
+    standalone: false, savedCwdOutsideProject: false, projectId: null, previewOnly: false,
     sessionIdRef: { current: null }, thinkingLevelOverrideRef: { current: null },
     fetch: fetchImpl,
+    withProjectQuery,
     MODELS_RETRY_DELAYS_MS: script(schedule.initializer.getText(source)).runInNewContext(),
     delay: async (ms) => { delays.push(ms); },
+    ...options,
   };
   for (const name of ["ModelError", "ModelNames", "ModelScopeWarnings", "ModelThinkingLevels", "ModelThinkingLevelMaps", "ModelList", "NewSessionDefaultModel", "ThinkingLevel"]) {
     context[`set${name}`] = (value) => writes.push([name, value]);
@@ -46,6 +62,20 @@ function setup(fetchImpl) {
   context.loadModels = loadScript.runInNewContext(context);
   return { context, writes, delays, run: () => retryScript.runInNewContext(context) };
 }
+
+test("model loading respects project scope and skips read-only previews", async () => {
+  const urls = [];
+  const fetchModels = async (url) => {
+    urls.push(url);
+    return Response.json({ models: {}, modelList: [] });
+  };
+  await setup(fetchModels, { projectId: "example" }).run();
+  await setup(fetchModels, { projectId: "example", savedCwdOutsideProject: true }).run();
+  const preview = setup(fetchModels, { previewOnly: true });
+  assert.equal(effectScript.runInNewContext(preview.context)(), undefined);
+  assert.deepEqual(preview.writes, []);
+  assert.deepEqual(urls, ["/api/models?cwd=%2Fproject&projectId=example", "/api/models?standalone=1"]);
+});
 
 test("model-load failures stay visible through bounded retries and clear on recovery", async () => {
   for (const [fetchImpl, expected] of [

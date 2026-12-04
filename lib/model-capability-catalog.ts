@@ -131,6 +131,12 @@ export function builtinModelCapabilities({ id, provider, baseUrl, api }: ModelLo
     return { reasoning: true, input: ["text"] };
   }
 
+  // The direct Anthropic catalog retired these IDs in Pi 1.8. Relays can
+  // still advertise them and use the SDK's legacy token-budget controls.
+  if (normalizedId === "claude-sonnet-4-5" || normalizedId === "claude-sonnet-4-5-20250929") {
+    return { reasoning: true, input: ["text", "image"], thinkingLevelMap: {} };
+  }
+
   if (normalizedId === "deepseek-v4-flash-vision-exp") {
     return {
       reasoning: true,

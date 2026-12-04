@@ -35,7 +35,7 @@ test("only renders the Agents switcher when the active session family has subage
   assert.match(source, /activeTopPanel === "agents" && activeSessionFamily && selectedSession/);
 });
 
-test("keeps the Agents panel open while switching sessions and anchors it in the chat area", () => {
+test("centers the Agents panel in the chat area and previews children beside the main chat", () => {
   assert.match(source, /const AGENT_PANEL_WIDTH = 420/);
   assert.match(
     source,
@@ -44,7 +44,15 @@ test("keeps the Agents panel open while switching sessions and anchors it in the
   // Top panels share the branch-style centered placement and remain inside the viewport.
   assert.match(source, /const centeredLeft = areaLeft \+ \(areaWidth - width\) \/ 2;/);
   assert.match(source, /const left = Math\.max\(8, Math\.min\(centeredLeft, viewportCss - width - 8\)\)/);
-  assert.match(source, /<div className="top-panel-agent-shell" style=\{\{ width: "calc\(420px \* var\(--ui-scale, 1\)\)" \}\}>[\s\S]*?<AgentSessionPanel[\s\S]*?onSelectSession=\{handleSelectSession\}/);
+  assert.match(source, /data-top-panel=\{activeTopPanel\}[\s\S]*?left: topPanelPos\.left,\s*width: topPanelPos\.width,/);
+
+  const panel = source.match(/<AgentSessionPanel\b[\s\S]*?\/>/)?.[0] ?? "";
+  assert.match(panel, /if \(session\.relation\?\.kind === "subagent"\) handleOpenSubagent\(session\.id\);\s*else handleSelectSession\(session\);/);
+
+  const openPreview = source.match(/const handleOpenSubagent = useCallback\([\s\S]*?\n  \}, \[isMobile\]\);/)?.[0] ?? "";
+  assert.match(openPreview, /setSubagentPreview\([\s\S]*?setRightPanelOpen\(true\)/);
+  assert.doesNotMatch(openPreview, /setSelectedSession|handleSelectSession/);
+  assert.match(source, /className="subagent-preview-content"[\s\S]*?session=\{previewSession\}[\s\S]*?previewOnly\s+soundEnabled=\{false\}/);
 });
 
 test("only renders branch toolbar controls for sessions with branches", () => {

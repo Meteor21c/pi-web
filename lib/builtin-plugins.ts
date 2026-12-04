@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, statSync } from "fs";
+import { existsSync, mkdirSync, readFileSync } from "fs";
 import { homedir } from "os";
 import { join, resolve } from "path";
 import {
@@ -18,6 +18,7 @@ import { getProjectTrustStatus } from "./project-trust";
 import { withPluginOperationLock } from "./plugin-operation-lock";
 import {
   BUILTIN_PLUGIN_DEFINITIONS,
+  builtinRecommendedSource,
   builtinRecommendedUpdateSource,
   npmPackageName,
   sameNpmPackageSource,
@@ -38,7 +39,7 @@ type SavedBuiltinPlugin = Partial<Pick<
   | "error"
   | "startedAt"
   | "finishedAt"
->> & { id: string };
+>> & { id: string; failedRecommendedVersion?: string };
 
 interface SavedBuiltinState {
   version: typeof BUILTIN_STATE_VERSION;
@@ -206,10 +207,7 @@ function mergeSavedPlugin(state: SavedBuiltinState, next: BuiltinPluginInfo): vo
 function readInstalledVersion(installedPath?: string): string | undefined {
   if (!installedPath) return undefined;
   try {
-    const path = statSync(installedPath).isDirectory()
-      ? join(installedPath, "package.json")
-      : join(installedPath, "package.json");
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as { version?: unknown };
+    const parsed = JSON.parse(readFileSync(join(installedPath, "package.json"), "utf8")) as { version?: unknown };
     return typeof parsed.version === "string" ? parsed.version : undefined;
   } catch {
     return undefined;
@@ -251,6 +249,10 @@ function packageScope(scope: ConfiguredPackage["scope"]): PluginScope {
   return scope === "project" ? "project" : "global";
 }
 
+function failedRecommendation(saved: SavedBuiltinState, definition: BuiltinPluginDefinition): boolean {
+  return savedPlugin(saved, definition.id)?.failedRecommendedVersion === definition.recommendedVersion;
+}
+
 function inspectInstalled(
   cwd: string,
   saved: SavedBuiltinState,
@@ -273,9 +275,14 @@ function inspectInstalled(
       ? undefined
       : conflictingPackageForDefinition(configured, definition);
     const installedPath = configuredPackage?.installedPath;
+    const installedVersion = readInstalledVersion(installedPath);
     let state: BuiltinPluginInstallState = savedPluginState?.state ?? "pending";
-    if (configuredPackage && installedPath) state = "ready";
-    else if (configuredPackage && state !== "error") state = "missing";
+    if (configuredPackage && installedPath) {
+      if (state !== "installing") {
+        const outdated = builtinRecommendedUpdateSource(definition, configuredPackage.source, installedVersion);
+        state = outdated && failedRecommendation(saved, definition) ? "error" : "ready";
+      }
+    } else if (configuredPackage && state !== "error" && state !== "installing") state = "missing";
     else if (conflictingPackage) state = "conflict";
     else if (!configuredPackage && state === "ready") state = "pending";
     const info = packageInfo(definition, {
@@ -290,7 +297,7 @@ function inspectInstalled(
       } : {}),
       ...(installedPath ? {
         installedPath,
-        installedVersion: readInstalledVersion(installedPath),
+        installedVersion,
       } : {}),
       ...(conflictingPackage ? {
         error: `检测到同名插件已由 ${conflictingPackage.source} 提供，未自动覆盖。`,
@@ -434,7 +441,8 @@ async function runBuiltinBootstrap(cwd: string, force = false): Promise<BuiltinP
     // A previously-ready package that is no longer configured was removed by
     // the user. A catalog migration may install a newly introduced starter,
     // but must not silently restore older packages. Explicit Retry may do so.
-    if (!force && !configured && savedPlugin(saved, definition.id)?.state === "ready") {
+    const previous = savedPlugin(saved, definition.id);
+    if (!force && !configured && (previous?.state === "ready" || previous?.failedRecommendedVersion)) {
       continue;
     }
     const conflict = configured ? undefined : conflictingPackageForDefinition(packages, definition);
@@ -445,6 +453,22 @@ async function runBuiltinBootstrap(cwd: string, force = false): Promise<BuiltinP
       });
       continue;
     }
+    const installedVersion = readInstalledVersion(configured?.installedPath);
+    const recommendedSource = configured && builtinRecommendedUpdateSource(
+      definition,
+      configured.source,
+      installedVersion,
+    );
+    if (configured?.installedPath && !recommendedSource) {
+      updateProgressState(saved, definition, "ready", {
+        configuredSource: configured.source,
+        configuredScope: packageScope(configured.scope),
+        installedPath: configured.installedPath,
+        installedVersion,
+      });
+      continue;
+    }
+    if (recommendedSource && !force && failedRecommendation(saved, definition)) continue;
     updateProgressState(saved, definition, "installing", {
       startedAt: new Date().toISOString(),
       ...(configured ? {
@@ -455,30 +479,21 @@ async function runBuiltinBootstrap(cwd: string, force = false): Promise<BuiltinP
     try {
       inspected.manager!.setProgressCallback(progressFor(definition, saved));
       if (configured) {
-        // Never rewrite a user's pinned/ranged source. Repair only the missing
-        // checkout, using exactly the source they configured.
+        // Repair a missing pinned/ranged checkout using its configured source.
         if (!configured.installedPath) {
-          await inspected.manager!.install(configured.source, { local: configured.scope === "project" });
-        } else {
-          const recommendedSource = builtinRecommendedUpdateSource(
-            definition,
-            configured.source,
-            readInstalledVersion(configured.installedPath),
-          );
-          if (recommendedSource) {
-            // Install the exact version audited with this Magent release while
-            // preserving the unpinned settings entry for later user updates.
-            await inspected.manager!.install(recommendedSource);
-          }
+          const source = configured.source.trim() === definition.source ? builtinRecommendedSource(definition) : configured.source;
+          await inspected.manager!.install(source, { local: configured.scope === "project" });
+        } else if (recommendedSource) {
+          await inspected.manager!.install(recommendedSource);
         }
       } else {
-        // Unpinned official source: the user can update it later from the same
-        // Installed view, and a future release does not need to vendor files.
-        await inspected.manager!.installAndPersist(definition.source);
+        await inspected.manager!.install(builtinRecommendedSource(definition));
+        inspected.manager!.addSourceToSettings(definition.source);
       }
       await inspected.settings!.flush();
       const refreshed = userPackageForDefinition(inspected.manager!.listConfiguredPackages(), definition);
       if (!refreshed?.installedPath) throw new Error("插件已配置，但安装目录尚未可用。");
+      delete savedPlugin(saved, definition.id)?.failedRecommendedVersion;
       updateProgressState(saved, definition, "ready", {
         configuredSource: refreshed.source,
         configuredScope: packageScope(refreshed.scope),
@@ -487,6 +502,8 @@ async function runBuiltinBootstrap(cwd: string, force = false): Promise<BuiltinP
         finishedAt: new Date().toISOString(),
       });
     } catch (error) {
+      const entry = savedPlugin(saved, definition.id);
+      if (recommendedSource && entry) entry.failedRecommendedVersion = definition.recommendedVersion;
       updateProgressState(saved, definition, "error", {
         error: error instanceof Error ? error.message : String(error),
         finishedAt: new Date().toISOString(),
@@ -542,7 +559,12 @@ export function ensureBuiltinPlugins(
   const current = getBuiltinPluginStatus(cwd);
   const saved = readSavedState();
   const tracksEveryDefinition = BUILTIN_PLUGIN_DEFINITIONS.every((definition) => Boolean(savedPlugin(saved, definition.id)));
-  if (!current.running && current.state === "ready") {
+  const needsRecommendedUpdate = BUILTIN_PLUGIN_DEFINITIONS.some((definition, index) => {
+    const installed = current.plugins[index];
+    return installed?.configuredSource && (options.force || !failedRecommendation(saved, definition))
+      && builtinRecommendedUpdateSource(definition, installed.configuredSource, installed.installedVersion);
+  });
+  if (!current.running && !needsRecommendedUpdate && current.state === "ready") {
     if (!tracksEveryDefinition) {
       current.plugins.forEach((plugin) => mergeSavedPlugin(saved, plugin));
       saved.state = "ready";
@@ -553,12 +575,13 @@ export function ensureBuiltinPlugins(
   // A user may intentionally remove a starter package. Once the bootstrap has
   // completed successfully, a normal app start must not silently reinstall it;
   // the explicit Retry action passes force:true when the user wants it back.
-  if (!options.force && !current.running && saved.state === "ready" && tracksEveryDefinition) return Promise.resolve(current);
+  if (!options.force && !current.running && !needsRecommendedUpdate && saved.state === "ready" && tracksEveryDefinition) return Promise.resolve(current);
   // A package from another source is deliberately left untouched. Once that
   // decision has been recorded, do not show a retry loop on every app launch;
   // the explicit Retry action can re-check after the user changes the package.
-  if (!options.force && !current.running && saved.state === "partial"
-    && current.plugins.every((plugin) => plugin.state === "ready" || plugin.state === "conflict")) {
+  if (!options.force && !current.running && !needsRecommendedUpdate && saved.state === "partial"
+    && current.plugins.every((plugin, index) => plugin.state === "ready" || plugin.state === "conflict"
+      || failedRecommendation(saved, BUILTIN_PLUGIN_DEFINITIONS[index]))) {
     return Promise.resolve(current);
   }
   const existing = globalState.__magentBuiltinPluginBootstrap?.task;

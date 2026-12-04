@@ -2,9 +2,9 @@ import {
   SessionManager,
   getAgentDir,
 } from "@earendil-works/pi-coding-agent";
-import { closeSync, type Dirent, existsSync, fstatSync, openSync, readSync, writeFileSync } from "fs";
+import { closeSync, type Dirent, existsSync, fstatSync, mkdirSync, openSync, readSync, writeFileSync } from "fs";
 import { readdir } from "fs/promises";
-import { isAbsolute, join, normalize as normalizePath, relative, resolve as resolvePath, sep } from "path";
+import { dirname, isAbsolute, join, normalize as normalizePath, relative, resolve as resolvePath, sep } from "path";
 import type { AgentMessage, ImageContent, SessionEntry, SessionHeader, SessionInfo, SessionContext } from "./types";
 import { normalizeToolCalls } from "./normalize";
 import { getThinkingPreview } from "./message-display";
@@ -424,10 +424,12 @@ export function persistPreparedSession(manager: SessionManager): string | undefi
   const header = manager.getHeader();
   if (!header) return;
 
+  // Pi creates its session directory on first write. This draft is saved earlier.
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   const entries = [header, ...manager.getEntries()].map((entry) => JSON.stringify(entry));
   writeFileSync(file, entries.join("\n") + "\n", { encoding: "utf8", flag: "wx", mode: 0o600 });
   // The active manager must append its first user message to this file, rather
-  // than opening it with "wx" as an unflushed Pi 1.6 session would.
+  // than opening it with "wx" as an unflushed Pi session would.
   (manager as unknown as { flushed: boolean }).flushed = true;
   return file;
 }

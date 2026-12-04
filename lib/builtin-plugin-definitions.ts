@@ -6,9 +6,9 @@ export const COMPUTER_USE_PLUGIN_SOURCE = "npm:@amaster.ai/pi-computer-use";
  * MeteorAgent ships a small, deliberately boring set of starter capabilities.
  *
  * These are references to the packages published in Pi's official community,
- * not forks or vendored copies.  Keeping the source unpinned is intentional:
- * users can update the same package from Settings → Plugins, while a future
- * MeteorAgent release can refresh this recommendation list independently.
+ * not forks or vendored copies. Keep the settings entry unpinned so users
+ * can update from Settings → Plugins. Automatic setup uses the reviewed
+ * version for each MeteorAgent release.
  *
  * Download counts are evidence captured from pi.dev on 2026-09-17.  They are
  * displayed as context only and are never used as a trust decision.
@@ -23,7 +23,7 @@ export const BUILTIN_PLUGIN_DEFINITIONS = [
     purposeEn: "Search and read webpages, GitHub, PDFs, and video pages",
     category: "tool",
     risk: "review",
-    recommendedVersion: "0.30.0",
+    recommendedVersion: "0.48.0",
     downloadsMonthly: 423_107,
     officialUrl: "https://pi.dev/packages/pi-web-access",
     repositoryUrl: "https://github.com/nicobailon/pi-web-access",
@@ -51,7 +51,7 @@ export const BUILTIN_PLUGIN_DEFINITIONS = [
     purposeEn: "Generate images with the image models available on your relay",
     category: "tool",
     risk: "review",
-    recommendedVersion: "0.1.17",
+    recommendedVersion: "0.1.46",
     downloadsMonthly: 9_291,
     officialUrl: "https://pi.dev/packages/@amaster.ai/pi-image-gen?name=image",
     repositoryUrl: "https://github.com/TGYD-helige/pi",
@@ -65,7 +65,7 @@ export const BUILTIN_PLUGIN_DEFINITIONS = [
     purposeEn: "Inspect and control the local desktop. Enabled by default in chats with tools.",
     category: "tool",
     risk: "review",
-    recommendedVersion: "0.1.17",
+    recommendedVersion: "0.1.46",
     downloadsMonthly: 6_780,
     officialUrl: "https://pi.dev/packages/@amaster.ai/pi-computer-use?name=computer",
     repositoryUrl: "https://github.com/TGYD-helige/pi/tree/master/packages/pi-computer-use",
@@ -75,6 +75,10 @@ export const BUILTIN_PLUGIN_DEFINITIONS = [
 
 export type BuiltinPluginDefinition = (typeof BUILTIN_PLUGIN_DEFINITIONS)[number];
 export type BuiltinPluginId = BuiltinPluginDefinition["id"];
+
+export function builtinRecommendedSource(definition: BuiltinPluginDefinition): string {
+  return `${definition.source}@${definition.recommendedVersion}`;
+}
 
 /**
  * Return the exact package source audited with this Magent release. Only the
@@ -90,8 +94,7 @@ export function builtinRecommendedUpdateSource(
   if (configuredSource.trim() !== definition.source || !installedVersion) return undefined;
   if (!valid(installedVersion) || !valid(definition.recommendedVersion)) return undefined;
   if (!lt(installedVersion, definition.recommendedVersion)) return undefined;
-  const packageName = npmPackageName(definition.source);
-  return packageName ? `npm:${packageName}@${definition.recommendedVersion}` : undefined;
+  return builtinRecommendedSource(definition);
 }
 
 export function builtinPluginById(id: string): BuiltinPluginDefinition | undefined {
