@@ -13,12 +13,13 @@ export function WebMaintenanceNotice() {
     const dialog = ref.current;
     if (!dialog) return;
     dialog.showModal();
+    dialog.querySelector("h2")?.focus({ preventScroll: true });
     return () => dialog.close();
   }, []);
 
   return (
     <dialog ref={ref} className={styles.notice} aria-labelledby="web-notice-title" aria-describedby="web-notice-reason web-notice-action">
-      <h2 id="web-notice-title">{t("webNotice.title")}</h2>
+      <h2 id="web-notice-title" tabIndex={-1}>{t("webNotice.title")}</h2>
       <p id="web-notice-reason">{t("webNotice.reason")}</p>
       <p id="web-notice-action"><strong>{t("webNotice.backup")}</strong>{locale === "en" ? " " : ""}{t("webNotice.switch")}</p>
       <details>

@@ -16,7 +16,7 @@
   overflow-wrap: anywhere;
 }
 .notice::backdrop { background: rgb(9 15 26 / 55%); }
-.notice h2 { font-size: 20px; line-height: 1.4; font-weight: 650; }
+.notice h2 { outline: none; font-size: 20px; line-height: 1.4; font-weight: 650; }
 .notice p, .notice details { margin-top: 12px; }
 .notice summary { color: var(--accent); cursor: pointer; width: fit-content; }
 .notice details { font-size: 13px; }
@@ -43,7 +43,7 @@
 .actions button:hover { background: var(--bg-hover); }
 .actions a { background: var(--accent); color: var(--accent-contrast); }
 .actions a:hover { background: var(--accent-hover); }
-.notice :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.notice :is(summary, button, a):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 @media (max-width: 400px) {
   .actions { flex-direction: column-reverse; }
   .actions > * { min-height: 44px; }

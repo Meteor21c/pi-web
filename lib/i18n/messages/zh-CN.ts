@@ -1115,7 +1115,7 @@ export const zhCNLocale: LocalePlugin = {
     "webNotice.switch": "再下载并安装桌面客户端。",
     "webNotice.how": "如何备份聊天记录？",
     "webNotice.export": "保存单个对话时，打开对话，点击顶部的用量统计，在「{info}」里选择「{export}」。",
-    "webNotice.copy": "备份全部对话时，请先等任务结束，退出 Web 版，再在运行 Web 版的电脑上复制整个 sessions 文件夹。默认位置如下。",
+    "webNotice.copy": "备份全部对话时，请等任务结束并退出 Web 版。然后在运行 Web 版的电脑上复制整个 sessions 文件夹。默认位置如下。",
     "webNotice.files": "如果改过保存位置，请以实际目录为准。项目文件和附件请另存一份。",
     "webNotice.thanks": "给您带来的不便，敬请谅解。感谢您的支持！",
     "webNotice.continue": "继续使用 Web 版",
