@@ -1109,6 +1109,18 @@ export const zhCNLocale: LocalePlugin = {
     "relay.usage.imageChargePending": "图片计费 · {count} 项等待上游同步",
     "relay.usage.syncing": "同步中",
     // brand auth & advanced
+    "webNotice.title": "MeteorAgent Web 版将停止维护",
+    "webNotice.reason": "为提升使用体验、方便扩展新功能，同时兼顾维护成本，我们将集中精力更新桌面客户端。",
+    "webNotice.backup": "请先备份 Web 版的聊天记录和重要附件，",
+    "webNotice.switch": "再下载并安装桌面客户端。",
+    "webNotice.how": "如何备份聊天记录？",
+    "webNotice.export": "保存单个对话时，打开对话，点击顶部的用量统计，在「{info}」里选择「{export}」。",
+    "webNotice.copy": "备份全部对话时，请先等任务结束，退出 Web 版，再在运行 Web 版的电脑上复制整个 sessions 文件夹。默认位置如下。",
+    "webNotice.files": "如果改过保存位置，请以实际目录为准。项目文件和附件请另存一份。",
+    "webNotice.thanks": "给您带来的不便，敬请谅解。感谢您的支持！",
+    "webNotice.continue": "继续使用 Web 版",
+    "webNotice.download": "下载桌面客户端",
+
     "brand.auth.title": "登录",
     "brand.auth.description": "登录流星 API 账号后，Magent 会自动同步模型分组。",
     "brand.auth.email": "邮箱",

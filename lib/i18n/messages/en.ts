@@ -1109,6 +1109,18 @@ export const enLocale: LocalePlugin = {
     "relay.usage.imageChargePending": "Image charge · {count} item(s) waiting for relay sync",
     "relay.usage.syncing": "Syncing",
     // brand auth & advanced
+    "webNotice.title": "Support for MeteorAgent Web is ending",
+    "webNotice.reason": "We’re focusing on the desktop app to improve usability, make new features easier to add, and keep maintenance costs manageable.",
+    "webNotice.backup": "Back up your Web chats and important attachments",
+    "webNotice.switch": "before downloading and installing the desktop app.",
+    "webNotice.how": "How do I back up my chats?",
+    "webNotice.export": "To save one chat, open it, click the usage stats at the top and choose “{export}” under “{info}”.",
+    "webNotice.copy": "To back up all chats, wait for tasks to finish, quit MeteorAgent Web and copy the entire sessions folder on the computer running it. The default locations are listed below.",
+    "webNotice.files": "If you chose another location, use that folder. Save project files and attachments separately.",
+    "webNotice.thanks": "We’re sorry for the inconvenience. Thank you for your support.",
+    "webNotice.continue": "Continue on Web",
+    "webNotice.download": "Download desktop app",
+
     "brand.auth.title": "Sign in",
     "brand.auth.description": "Sign in with your meteor21c account — we'll set everything up for you.",
     "brand.auth.email": "Email",

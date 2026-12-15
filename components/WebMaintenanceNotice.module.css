@@ -1,0 +1,50 @@
+.notice {
+  margin: auto;
+  width: min(29rem, calc(100% - 2rem));
+  max-width: none;
+  max-height: calc(100dvh - 3rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  padding: clamp(18px, 4vw, 26px);
+  background: var(--bg);
+  color: var(--text);
+  box-shadow: 0 20px 70px rgb(0 0 0 / 22%);
+  font-size: 14px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.notice::backdrop { background: rgb(9 15 26 / 55%); }
+.notice h2 { font-size: 20px; line-height: 1.4; font-weight: 650; }
+.notice p, .notice details { margin-top: 12px; }
+.notice summary { color: var(--accent); cursor: pointer; width: fit-content; }
+.notice details { font-size: 13px; }
+.notice details p { margin-top: 8px; }
+.notice ul { margin-top: 5px; }
+.notice code { font-size: 12px; user-select: text; }
+.thanks { color: var(--text-muted); font-size: 13px; }
+.actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; margin-top: 22px; }
+.actions > * {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: 5px;
+  min-height: 40px;
+  padding: 8px 14px;
+  border-radius: 10px;
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 550;
+  line-height: 1.45;
+  text-decoration: none;
+}
+.actions button { border: 1px solid var(--border); color: var(--text); }
+.actions button:hover { background: var(--bg-hover); }
+.actions a { background: var(--accent); color: var(--accent-contrast); }
+.actions a:hover { background: var(--accent-hover); }
+.notice :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+@media (max-width: 400px) {
+  .actions { flex-direction: column-reverse; }
+  .actions > * { min-height: 44px; }
+}

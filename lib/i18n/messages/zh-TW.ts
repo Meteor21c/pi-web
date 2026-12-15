@@ -1109,6 +1109,18 @@ export const zhTWLocale: LocalePlugin = {
     "relay.usage.imageChargePending": "圖片計費 · {count} 項等待上游同步",
     "relay.usage.syncing": "同步中",
     // brand auth & advanced
+    "webNotice.title": "MeteorAgent 網頁版將停止維護",
+    "webNotice.reason": "為了提升使用體驗、方便擴充新功能，同時兼顧維護成本，我們將集中精力更新桌面版。",
+    "webNotice.backup": "請先備份網頁版的聊天記錄和重要附件，",
+    "webNotice.switch": "再下載並安裝桌面版。",
+    "webNotice.how": "如何備份聊天記錄？",
+    "webNotice.export": "要保存單一對話，請開啟對話，點選上方的用量統計，在「{info}」中選擇「{export}」。",
+    "webNotice.copy": "要備份全部對話，請等工作結束，關閉網頁版，再從執行網頁版的電腦複製整個 sessions 資料夾。預設位置如下。",
+    "webNotice.files": "如果變更過儲存位置，請以實際目錄為準。專案檔案和附件請另外備份。",
+    "webNotice.thanks": "造成不便，敬請見諒。感謝您的支持！",
+    "webNotice.continue": "繼續使用網頁版",
+    "webNotice.download": "下載桌面版",
+
     "brand.auth.title": "登入",
     "brand.auth.description": "使用你的 meteor21c 帳號登入，剩下的交給我們自動完成。",
     "brand.auth.email": "電子郵件",
