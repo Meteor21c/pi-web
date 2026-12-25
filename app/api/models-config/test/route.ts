@@ -8,6 +8,7 @@ import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security"
 import { readRelayGroups } from "@/lib/relay-group-store";
 import type { SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { withProviderDefaultThinking } from "@/lib/model-auto-reasoning";
+import { prepareRelayModelRequest } from "@/lib/relay-responses";
 
 export const dynamic = "force-dynamic";
 
@@ -96,13 +97,7 @@ export async function POST(req: Request) {
     const startedAt = Date.now();
 
     try {
-      const message = await completeSimple(model, {
-        messages: [{
-          role: "user",
-          content: "Reply with OK only.",
-          timestamp: Date.now(),
-        }],
-      }, withProviderDefaultThinking<typeof model, SimpleStreamOptions>(model, {
+      const options: SimpleStreamOptions = {
         apiKey: resolved.auth.apiKey,
         headers: resolved.auth.headers,
         maxTokens: 16,
@@ -111,7 +106,15 @@ export async function POST(req: Request) {
         cacheRetention: "none",
         signal: controller.signal,
         onResponse: (response) => { status = response.status; },
-      }));
+      };
+      const request = prepareRelayModelRequest(model, withProviderDefaultThinking(model, options));
+      const message = await completeSimple(request.model, {
+        messages: [{
+          role: "user",
+          content: "Reply with OK only.",
+          timestamp: Date.now(),
+        }],
+      }, request.options);
 
       const latencyMs = Date.now() - startedAt;
       if (message.stopReason === "error" || message.stopReason === "aborted") {

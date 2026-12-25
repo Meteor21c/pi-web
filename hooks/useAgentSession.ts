@@ -20,6 +20,7 @@ import { normalizeToolCalls } from "@/lib/normalize";
 import { AgentCommandError, isPromptRejectedError, sendAgentCommand } from "@/lib/agent-client";
 import { clearDraft, rekeyDraft, restoreDraftSubmission, toChatDraftImage, type ChatDraft, type ChatDraftImage } from "@/lib/draft-store";
 import type { QueueAction, QueuedMessages } from "@/lib/agent-input-queue";
+import { appendFileAttachmentPaths } from "@/lib/file-attachments";
 import { appendImageAttachmentPaths } from "@/lib/file-fuzzy";
 import { withProjectQuery } from "@/lib/file-paths";
 import type { AttachedImage } from "@/lib/image-attachments";
@@ -155,7 +156,7 @@ export interface SlashCommandInfo {
 
 export type BuiltinSlashCommandResult =
   | { handled: false }
-  | { handled: true; message?: string; error?: string; action?: "openSessionStats" };
+  | { handled: true; message?: string; error?: string; action?: "openSessionStats" | "openMcpSettings" };
 
 export interface UseAgentSessionOptions {
   session: SessionInfo | null;
@@ -176,6 +177,7 @@ export interface UseAgentSessionOptions {
   /** Registers an action that lazily starts the session and loads its prompt and tools. */
   onSystemInfoLoaderChange?: (loader: (() => Promise<void>) | null) => void;
   onSessionStatsPanelOpen?: () => void;
+  onOpenMcpSettings?: () => void;
   setToolPreset?: (preset: ToolPreset) => void;
   deferInitialScroll?: boolean;
   subagentMode?: SubagentMode;
@@ -267,9 +269,8 @@ export interface ChatInputHandle {
   insertText: (text: string) => void;
   insertIfEmpty: (content: string) => void;
   replaceMessage: (message: UserMessage) => void;
-  addImages: (files: File[]) => void;
   rekeyDraft: (previousKey: string, nextKey: string) => void;
-  restoreSubmission: (text: string, images?: ChatDraftImage[], targetDraftKey?: string) => void;
+  restoreSubmission: (text: string, images?: ChatDraftImage[], targetDraftKey?: string, filePaths?: string[]) => void;
 }
 
 type SelectedModel = { provider: string; modelId: string };
@@ -294,7 +295,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const { subagentMode, composerWorkMode, computerUseApprovalPolicy, previewOnly, beforePrompt } = opts;
   const {
     session, newSessionCwd, projectId, savedCwdOutsideProject, newSessionDraftKey, onAgentEnd, onAttentionNeeded, onSessionCreated, onSessionForked,
-    modelsRefreshKey, onBranchDataChange, onSystemPromptChange, onSystemToolsChange, onSystemInfoLoaderChange, onSessionStatsPanelOpen,
+    modelsRefreshKey, onBranchDataChange, onSystemPromptChange, onSystemToolsChange, onSystemInfoLoaderChange, onSessionStatsPanelOpen, onOpenMcpSettings,
   } = opts;
 
   const standalone = projectId === null;
@@ -377,6 +378,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const bashRunningRef = useRef(false);
   const bashRecoveryIdRef = useRef(0);
   const handleAgentEventRef = useRef<((event: AgentEvent) => void) | null>(null);
+  const readAfterReattachRef = useRef<((sid: string) => void) | null>(null);
   const initialScrollDoneRef = useRef(Boolean(opts.deferInitialScroll));
   const lastUserMsgRef = useRef<HTMLDivElement | null>(null);
   const pendingScrollToUserRef = useRef(false);
@@ -418,6 +420,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       ),
       readinessTimeoutMs: EVENT_STREAM_READY_TIMEOUT_MS,
       reconnectDelayMs: EVENT_STREAM_RECONNECT_DELAY_MS,
+      onResumed: (sid) => readAfterReattachRef.current?.(sid),
       onUnexpectedError: (error) => {
         console.error("Failed to maintain the agent event stream:", error);
       },
@@ -553,6 +556,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     text: string,
     images: ChatDraftImage[] | undefined,
     targetDraftKey: string | undefined,
+    filePaths?: string[],
   ) => {
     const draftImages = images?.map(toChatDraftImage);
     const destinationDraftKey = resolveComposerDraftKey(targetDraftKey);
@@ -563,9 +567,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     ) return;
     const input = opts.chatInputRef?.current;
     if (input) {
-      input.restoreSubmission(text, draftImages, destinationDraftKey);
+      input.restoreSubmission(text, draftImages, destinationDraftKey, filePaths);
     } else if (destinationDraftKey) {
-      restoreDraftSubmission(destinationDraftKey, text, draftImages);
+      restoreDraftSubmission(destinationDraftKey, text, draftImages, filePaths);
     }
   }, [newSessionDraftKey, opts.chatInputRef, resolveComposerDraftKey]);
 
@@ -990,6 +994,47 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
   }, []);
 
+  const answerExtensionCustomUi = useCallback(async (requestId: string, value: unknown) => {
+    const sid = sessionIdRef.current;
+    if (!sid) return;
+    try {
+      await sendAgentCommand(sid, {
+        type: "extension_ui_response",
+        id: requestId,
+        ...(value === undefined ? { cancelled: true } : { customValue: value }),
+      });
+    } catch (e) {
+      console.error("Failed to answer extension custom UI:", e);
+    }
+  }, []);
+
+  const sendExtensionCardMessage = useCallback(async (requestId: string, message: unknown) => {
+    const sid = sessionIdRef.current;
+    if (!sid) return;
+    try {
+      await sendAgentCommand(sid, {
+        type: "extension_ui_card_message",
+        id: requestId,
+        message,
+      });
+    } catch (e) {
+      console.error("Failed to send extension web card message:", e);
+    }
+  }, []);
+
+  const fallbackExtensionCard = useCallback(async (requestId: string) => {
+    const sid = sessionIdRef.current;
+    if (!sid) return;
+    try {
+      await sendAgentCommand(sid, {
+        type: "extension_ui_card_fallback",
+        id: requestId,
+      });
+    } catch (e) {
+      console.error("Failed to fall back from extension web card:", e);
+    }
+  }, []);
+
   const addNotice = useCallback((notice: { id?: string; message: string; type?: NoticeType }) => {
     const message = notice.message.trim();
     if (!message) return;
@@ -1178,7 +1223,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     while (agentRunningRef.current && Date.now() - startedAt < PROMPT_SETTLE_MAX_MS) {
       if (runId !== undefined && promptRunIdRef.current !== runId) return;
       try {
-        const res = await fetch(`/api/agent/${encodeURIComponent(sid)}`);
+        const res = await fetch(`/api/agent/${encodeURIComponent(sid)}?slim=1`);
         if (res.ok) {
           const data = await res.json() as { running?: boolean; state?: AgentStateResponse };
           if (!sessionHookMountedRef.current || sessionIdRef.current !== sid
@@ -1209,7 +1254,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     ) {
       await delay(BASH_STATE_RECONCILE_MS);
       try {
-        const res = await fetch(`/api/agent/${encodeURIComponent(sid)}`);
+        const res = await fetch(`/api/agent/${encodeURIComponent(sid)}?slim=1`);
         if (!res.ok) continue;
         const data = await res.json() as { state?: AgentStateResponse };
         syncLiveModel(data.state);
@@ -1229,7 +1274,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   const refreshLiveContextUsage = useCallback(async (sid: string, signal?: AbortSignal) => {
     const runId = promptRunIdRef.current;
-    const response = await fetch(`/api/agent/${encodeURIComponent(sid)}`, { signal });
+    const response = await fetch(`/api/agent/${encodeURIComponent(sid)}?slim=1`, { signal });
     if (!response.ok) return;
     const { state } = await response.json() as { state?: AgentStateResponse };
     if (sessionHookMountedRef.current && sessionIdRef.current === sid && promptRunIdRef.current === runId
@@ -1604,16 +1649,17 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   }, [addNotice, cancelEventStreamGrace, handleExtensionUiRequest, loadGoal, loadSession, loadTools, notifyPromptStage, onAgentEnd, refreshLiveContextUsage, scheduleEventStreamClose, scrollToBottom, settleUiStage, syncLiveModel, syncRunActivity, t, touchRunActivity, updateGoalState, updateWorkMode]);
   handleAgentEventRef.current = handleAgentEvent;
 
-  const handleSend = useCallback(async (message: string, images?: AttachedImage[], restoreDraft = true) => {
+  const handleSend = useCallback(async (message: string, images?: AttachedImage[], restoreDraft = true, filePaths?: string[]) => {
     const trimmedMessage = message.trim();
-    if (!trimmedMessage && !images?.length) return;
+    const hasAttachments = Boolean(images?.length || filePaths?.length);
+    if (!trimmedMessage && !hasAttachments) return;
     if (agentRunningRef.current || bashRunningRef.current) {
-      if (restoreDraft) restoreSubmission(message, images, composerDraftKey);
+      if (restoreDraft) restoreSubmission(message, images, composerDraftKey, filePaths);
       return;
     }
-    const isSlashCommandPrompt = !images?.length && trimmedMessage.startsWith("/");
+    const isSlashCommandPrompt = !hasAttachments && trimmedMessage.startsWith("/");
 
-    const isBashCommand = !images?.length && trimmedMessage.startsWith("!");
+    const isBashCommand = !hasAttachments && trimmedMessage.startsWith("!");
     if (isBashCommand) {
       const isExcluded = trimmedMessage.startsWith("!!");
       const bashCmd = (isExcluded ? trimmedMessage.slice(2) : trimmedMessage.slice(1)).trim();
@@ -1635,7 +1681,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     cancelEventStreamGrace();
     rpcPromptPendingRef.current = true;
 
-    const promptMessage = appendImageAttachmentPaths(message, images);
+    const promptMessage = appendFileAttachmentPaths(appendImageAttachmentPaths(message, images), filePaths);
     const imageBlocks = images?.map((img) => ({ type: "image" as const, source: { type: "base64" as const, media_type: img.mimeType, data: img.data } }));
     const modeState = workModeRef.current?.sid === sessionIdRef.current ? workModeRef.current?.state : undefined;
     const optimisticMode = modeState?.pendingWorkMode ?? modeState?.workMode ?? composerWorkMode;
@@ -1736,7 +1782,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           : [...prev.slice(0, optimisticIndex), ...prev.slice(optimisticIndex + 1)];
       });
       addNotice({ type: "error", message: e instanceof Error ? e.message : String(e) });
-      if (restoreDraft) restoreSubmission(message, images, composerDraftKey);
+      if (restoreDraft) restoreSubmission(message, images, composerDraftKey, filePaths);
       optimisticUserMessageRef.current = null;
       // Rejection only describes this submission. Another tab or an event we
       // missed may still have a real run active for the same session, so keep
@@ -2011,7 +2057,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (!result.handled) return result;
       if (result.error) {
         addNotice({ type: "error", message: result.error });
-      } else if (result.action !== "openSessionStats") {
+      } else if (result.action !== "openSessionStats" && result.action !== "openMcpSettings") {
         addNotice({ type: "success", message: result.message ?? "Command completed" });
       }
       return result;
@@ -2063,6 +2109,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           return complete({ handled: true, action: "openSessionStats" });
         }
 
+        case "mcp": {
+          onOpenMcpSettings?.();
+          return complete({ handled: true, action: "openMcpSettings" });
+        }
+
         case "copy": {
           if (!sid) return complete({ handled: true, error: "No active session" });
           const data = await sendAgentCommand<LastAssistantTextResponse>(sid, { type: "get_last_assistant_text" });
@@ -2097,7 +2148,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     } finally {
       if (commandName === "compact") setIsCompacting(false);
     }
-  }, [activeLeafId, addNotice, ensureNewSession, isCompacting, loadModels, loadSession, loadSlashCommands, loadTools, promoteNewSession, onSessionForked, onSessionStatsPanelOpen, t]);
+  }, [activeLeafId, addNotice, ensureNewSession, isCompacting, loadModels, loadSession, loadSlashCommands, loadTools, promoteNewSession, onSessionForked, onSessionStatsPanelOpen, onOpenMcpSettings, t]);
 
   // Let AgentSession.prompt decide atomically whether to queue against the
   // current run or start a new turn if it settled while the request was in
@@ -2105,9 +2156,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const handleFollowUp = useCallback(async (
     message: string,
     images?: AttachedImage[],
+    filePaths?: string[],
   ) => {
     const sid = sessionIdRef.current;
-    const restore = () => restoreSubmission(message, images, composerDraftKey);
+    const restore = () => restoreSubmission(message, images, composerDraftKey, filePaths);
     if (!sid) {
       restore();
       addNotice({ type: "error", message: "No active session for the queued message" });
@@ -2117,11 +2169,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     try {
       await sendAgentCommand(sid, {
         type: "prompt",
-        message: appendImageAttachmentPaths(message, images),
+        message: appendFileAttachmentPaths(appendImageAttachmentPaths(message, images), filePaths),
         streamingBehavior: "followUp",
         ...(piImages?.length ? {
           images: piImages,
-          draftMessage: message,
+          draftMessage: appendFileAttachmentPaths(message, filePaths),
           imagePaths: images?.map((image) => image.filePath ?? null),
         } : {}),
       });
@@ -2161,7 +2213,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             : []),
         }));
       }
-      if (draft) restoreSubmission(draft.value, draft.images, composerDraftKey);
+      if (draft) restoreSubmission(draft.value, draft.images, composerDraftKey, draft.filePaths);
     } catch (e) {
       console.error("Failed to update queued message:", e);
       addNotice({ type: "error", message: t("chat.queueActionFailed") });
@@ -2375,6 +2427,33 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       }
     }
   }, [scrollToBottom]);
+
+  // When an active SSE stream drops and reconnects, reconcile any messages,
+  // tool results, or completion events missed while disconnected.
+  readAfterReattachRef.current = (sid: string) => {
+    void loadSession(sid, false, true).then((agentState) => {
+      if (!sessionHookMountedRef.current || sessionIdRef.current !== sid) return;
+      const state = agentState?.state;
+      const live = Boolean(agentState?.running && (state?.isStreaming || state?.isPromptRunning));
+      if (live && state) {
+        if (syncRunActivity(state.runActivity, state.isStreaming ? "waiting_model" : "running_command")) {
+          sdkAgentActiveRef.current = Boolean(state.isStreaming);
+          rpcPromptPendingRef.current = Boolean(state.isPromptRunning);
+          agentRunningRef.current = true;
+          setAgentRunning(true);
+        }
+        if (state.isBashRunning && !bashRunningRef.current) {
+          bashRunningRef.current = true;
+          setBashRunning(true);
+          void waitForBashSettlement(sid);
+        }
+      } else if (agentState && agentRunningRef.current) {
+        // The run finished while the stream was down; confirm and settle cleanly.
+        void waitForPromptSettlement(sid);
+      }
+      if (state?.isCompacting !== undefined) setIsCompacting(state.isCompacting);
+    });
+  };
 
   // Load session on mount
   useEffect(() => {
@@ -2590,7 +2669,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     retryInfo, contextUsage, systemPrompt, forkingEntryId,
     isCompacting, compactError, compactResult, currentModel, displayModel, modelSwitching, sessionStats,
     slashCommands, slashCommandsLoading, availableTools, queuedMessages,
-    notices: noticeState.visible, extensionDialog, extensionCustomUi, extensionStatuses, extensionWidgets, respondToExtensionUi, sendExtensionCustomInput,
+    notices: noticeState.visible, extensionDialog, extensionCustomUi, extensionStatuses, extensionWidgets, respondToExtensionUi, sendExtensionCustomInput, answerExtensionCustomUi, sendExtensionCardMessage, fallbackExtensionCard,
     isAutoModelSelection: isNew && newSessionModel === null,
     agentPhase,
     activeRunStartedAt: runClock?.startedAt ?? null,

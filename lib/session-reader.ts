@@ -18,6 +18,8 @@ import { listSessionsIncremental } from "./session-list-scanner";
 import { readSessionThinkingSelection } from "./session-thinking";
 import { readUserTurnMetadata } from "./session-work-mode";
 import { readSessionForkOrigin, SESSION_FORK_ORIGIN_TYPE } from "./session-fork-origin";
+import { readSideQuestionParent, SESSION_SIDE_QUESTION_TYPE } from "./session-side-question";
+import { stripThinkingSignaturesFromMessage } from "./agent-event-wire";
 
 export { getAgentDir };
 
@@ -472,9 +474,10 @@ function getSessionSettings(entries: SessionEntry[], leafId?: string | null): Pi
 export interface BuildSessionContextOptions {
   deferThinking?: boolean;
   deferToolResultImages?: boolean;
+  deferUserImages?: boolean;
   tail?: number;
   excludeLeaf?: boolean;
-  /** Session id used to build lazy URLs for historical tool-result images. */
+  /** Session id used to build lazy URLs for historical tool-result and user images. */
   sessionId?: string;
 }
 
@@ -619,6 +622,36 @@ function deferToolResultBase64Images(
   return { ...message, content };
 }
 
+function deferUserMessageBase64Images(
+  message: AgentMessage,
+  sessionId: string | undefined,
+  entryId: string,
+): AgentMessage {
+  if (message.role !== "user" || !Array.isArray(message.content) || !sessionId) return message;
+
+  let changed = false;
+  const content = message.content.map((block, blockIndex) => {
+    const image = base64ImageInfo(block);
+    if (
+      !image
+      || !image.mime
+      || !TOOL_RESULT_IMAGE_MIMES.has(image.mime)
+      || image.bytes <= 0
+      || image.bytes > MAX_TOOL_RESULT_IMAGE_BYTES
+    ) {
+      return block;
+    }
+    changed = true;
+    const source: ImageContent["source"] = {
+      type: "url",
+      media_type: image.mime,
+      url: `/api/sessions/${encodeURIComponent(sessionId)}/entries/${encodeURIComponent(entryId)}/user-image?blockIndex=${blockIndex}`,
+    };
+    return { type: "image", source } satisfies ImageContent;
+  });
+  return changed ? { ...message, content } : message;
+}
+
 // Convert a session entry on the active branch into a UI message.
 // Returns null for entries that do not map to chat history (metadata, non-message types).
 function entryToUiMessage(
@@ -632,12 +665,19 @@ function entryToUiMessage(
   // normalizeToolCalls is a secondary guard (returns non-assistant messages as-is).
   switch (entry.type) {
     case "message": {
-      let message = options.deferToolResultImages
-        ? deferToolResultBase64Images(normalizeToolCalls(entry.message), options.sessionId, entry.id)
-        : normalizeToolCalls(entry.message);
+      let message = normalizeToolCalls(entry.message);
+      if (options.deferToolResultImages) {
+        message = deferToolResultBase64Images(message, options.sessionId, entry.id);
+      }
+      if (options.deferUserImages) {
+        message = deferUserMessageBase64Images(message, options.sessionId, entry.id);
+      }
       const legacyContent = message.role === "assistant" ? (message as { content: unknown }).content : undefined;
       if (typeof legacyContent === "string") {
         message = { ...message, content: [{ type: "text", text: legacyContent }] } as AgentMessage;
+      }
+      if (message.role === "assistant") {
+        message = stripThinkingSignaturesFromMessage(message);
       }
       if (!options.deferThinking || message.role !== "assistant") return message;
       const content = message.content;
@@ -680,14 +720,25 @@ function entryToUiMessage(
       };
     case "custom": {
       const origin = readSessionForkOrigin(entry);
-      if (!origin || origin.sessionId !== options.sessionId) return null;
-      return {
-        role: "custom",
-        customType: SESSION_FORK_ORIGIN_TYPE,
-        content: "",
-        display: false,
-        timestamp: parseEntryTimestamp(entry.timestamp),
-      };
+      if (origin && origin.sessionId === options.sessionId) {
+        return {
+          role: "custom",
+          customType: SESSION_FORK_ORIGIN_TYPE,
+          content: "",
+          display: false,
+          timestamp: parseEntryTimestamp(entry.timestamp),
+        };
+      }
+      if (options.sessionId && readSideQuestionParent(entry, options.sessionId)) {
+        return {
+          role: "custom",
+          customType: SESSION_SIDE_QUESTION_TYPE,
+          content: "",
+          display: false,
+          timestamp: parseEntryTimestamp(entry.timestamp),
+        };
+      }
+      return null;
     }
     default:
       return null;

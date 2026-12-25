@@ -15,6 +15,7 @@ import { USER_QUESTION_TOOL } from "@/lib/user-questions";
 import { readPreferredApprovalPolicy, savePreferredApprovalPolicy, type ComputerUseApprovalPolicy } from "@/lib/computer-use-approval-policy";
 import { GOAL_CONTINUATION_TYPE, GOAL_OUTCOME_TYPE } from "@/lib/session-goal-types";
 import { isSessionForkDivider } from "@/lib/session-fork-origin";
+import { isSideQuestionDivider } from "@/lib/session-side-question";
 import { AUTOMATIC_SUBAGENT_RETRY_TYPE, DEFAULT_SUBAGENT_MODE, SUBAGENT_RESULTS_TYPE, type SubagentMode } from "@/lib/subagent-mode";
 import { readTurnDurationMs, TURN_TIMING_TYPE } from "@/lib/session-timing";
 import { SUBAGENT_NOTIFICATION_TYPE } from "@/lib/subagent-display";
@@ -31,6 +32,9 @@ import { ExtensionStatusBar } from "./ExtensionStatusBar";
 import { AnsiText } from "./AnsiText";
 import { useI18n } from "@/hooks/useI18n";
 import { useAgentSession, type AgentPhase, type NoticeItem } from "@/hooks/useAgentSession";
+import { useWebCards } from "@/hooks/useWebCards";
+import { WebCardHostContext } from "./web-card-context";
+import { PluginUiCard } from "./PluginUiCard";
 import { useDragDrop } from "@/hooks/useDragDrop";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useRelayActualCosts } from "@/hooks/useRelayActualCosts";
@@ -69,6 +73,7 @@ interface Props {
   onSystemInfoLoaderChange?: (loader: (() => Promise<void>) | null) => void;
   onSessionStatsChange?: (stats: SessionStatsInfo | null) => void;
   onSessionStatsPanelOpen?: () => void;
+  onOpenMcpSettings?: () => void;
   onContextUsageChange?: (usage: { percent: number | null; contextWindow: number; tokens: number | null } | null) => void;
   onOpenFile?: (filePath: string) => void;
   onOpenSession?: (sessionId: string) => void;
@@ -342,9 +347,15 @@ function TurnLabels({ message, modelNames, modeLabel }: {
   );
 }
 
-export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initialScrollPosition, onScrollPositionChange, sessionRunning, newSessionCwd, projectId, savedCwdOutsideProject, uploadCwd, newSessionDraftKey, onAgentEnd, onAttentionNeeded, onSessionCreated, onSessionForked, modelsRefreshKey, chatInputRef, onBranchDataChange, onSystemPromptChange, onSystemToolsChange, onToolPresetControlChange, onSessionReloadControlChange, onSystemInfoLoaderChange, onSessionStatsChange, onSessionStatsPanelOpen, onContextUsageChange, onOpenFile, onOpenSession, subagentStatuses, previewOnly = false, onAskInNewChat, onAskInSideChat, onPrepareSideQuestion, desktopSideConversation = false, onSideQuestionParentApproval, beforeSideQuestionPrompt, quoteSelectionEnabled = false, sidePanel = false, initialPrompt, onInitialPromptConsumed, soundEnabled = true, onSoundToggle, playDoneSound = () => {}, unlockAudio }: Props) {
+export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initialScrollPosition, onScrollPositionChange, sessionRunning, newSessionCwd, projectId, savedCwdOutsideProject, uploadCwd, newSessionDraftKey, onAgentEnd, onAttentionNeeded, onSessionCreated, onSessionForked, modelsRefreshKey, chatInputRef, onBranchDataChange, onSystemPromptChange, onSystemToolsChange, onToolPresetControlChange, onSessionReloadControlChange, onSystemInfoLoaderChange, onSessionStatsChange, onSessionStatsPanelOpen, onOpenMcpSettings, onContextUsageChange, onOpenFile, onOpenSession, subagentStatuses, previewOnly = false, onAskInNewChat, onAskInSideChat, onPrepareSideQuestion, desktopSideConversation = false, onSideQuestionParentApproval, beforeSideQuestionPrompt, quoteSelectionEnabled = false, sidePanel = false, initialPrompt, onInitialPromptConsumed, soundEnabled = true, onSoundToggle, playDoneSound = () => {}, unlockAudio }: Props) {
   const { t } = useI18n();
   const isMobile = useIsMobile();
+  const [sideHistoryExpanded, setSideHistoryExpanded] = useState(false);
+  const [prevSideSessionId, setPrevSideSessionId] = useState<string | null>(session?.id ?? null);
+  if ((session?.id ?? null) !== prevSideSessionId) {
+    setPrevSideSessionId(session?.id ?? null);
+    setSideHistoryExpanded(false);
+  }
   const showMinimapRail = !previewOnly && !sidePanel && !isMobile;
   const completionNotificationsEnabled = !previewOnly && session?.relation?.kind !== "subagent";
   const [subagentMode, setSubagentMode] = useState<SubagentMode>(DEFAULT_SUBAGENT_MODE);
@@ -393,7 +404,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
     retryInfo, contextUsage, forkingEntryId,
     isCompacting, compactError, compactResult, displayModel: displayModelValue, modelSwitching, sessionStats,
     slashCommands, slashCommandsLoading, availableTools, queuedMessages,
-    notices, extensionDialog, extensionCustomUi, extensionStatuses, extensionWidgets, respondToExtensionUi, sendExtensionCustomInput, setNoticePaused,
+    notices, extensionDialog, extensionCustomUi, extensionStatuses, extensionWidgets, respondToExtensionUi, sendExtensionCustomInput, answerExtensionCustomUi, sendExtensionCardMessage, fallbackExtensionCard, setNoticePaused,
     isAutoModelSelection,
     agentPhase, activeRunStartedAt, runLastActivityAt,
     isNew,
@@ -409,7 +420,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
     loadContext, activeLeafId, scrollToBottom, scrollToMessage,
   } = useAgentSession({
     session, sessionRunning, newSessionCwd, projectId, savedCwdOutsideProject, newSessionDraftKey, onAgentEnd: wrappedOnAgentEnd, onAttentionNeeded, onSessionCreated, onSessionForked,
-    modelsRefreshKey, chatInputRef, onBranchDataChange, onSystemPromptChange, onSystemToolsChange, onSystemInfoLoaderChange, onSessionStatsPanelOpen,
+    modelsRefreshKey, chatInputRef, onBranchDataChange, onSystemPromptChange, onSystemToolsChange, onSystemInfoLoaderChange, onSessionStatsPanelOpen, onOpenMcpSettings,
     deferInitialScroll: Boolean(pendingScrollRestore),
     subagentMode: previewOnly || session?.relation?.kind === "subagent" ? undefined : desktopSideConversation ? "off" : subagentMode,
     previewOnly,
@@ -418,6 +429,17 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
     computerUseApprovalPolicy: completionNotificationsEnabled && !desktopSideConversation ? computerUseApprovalPolicy ?? "ask" : "ask",
   });
   const persistedSessionId = session?.id ?? sessionIdRef.current ?? undefined;
+  const { cards: webCards } = useWebCards(persistedSessionId, session?.cwd ?? newSessionCwd);
+  const claimedToolCard = extensionCustomUi?.webCard?.kind === "tool" ? extensionCustomUi : null;
+  const webCardHostValue = useMemo(() => ({
+    cards: webCards,
+    sessionId: persistedSessionId,
+    cwd: session?.cwd ?? newSessionCwd ?? undefined,
+    claimedToolCallId: claimedToolCard?.webCard?.kind === "tool" ? claimedToolCard.webCard.toolCallId : null,
+    claimedRequestId: claimedToolCard?.id ?? null,
+    onAnswer: (requestId: string, value: unknown) => { void answerExtensionCustomUi(requestId, value); },
+    onFallBack: (requestId: string) => { void fallbackExtensionCard(requestId); },
+  }), [answerExtensionCustomUi, claimedToolCard, fallbackExtensionCard, newSessionCwd, persistedSessionId, session?.cwd, webCards]);
   const goalCardStorageKey = persistedSessionId && `meteoragent:closed-goal:${persistedSessionId}`;
   const [closedGoalCard, setClosedGoalCard] = useState<{ key: string; revision: string | null } | null>(null);
   const endedGoal = sessionGoal?.status === "completed" || sessionGoal?.status === "cancelled" ? sessionGoal : null;
@@ -1066,10 +1088,10 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
   useEffect(() => () => { onContextUsageChange?.(null); }, [onContextUsageChange]);
 
   const onDrop = useCallback((files: File[]) => {
-    chatInputRef?.current?.addImages(files);
+    chatInputRef?.current?.addFiles(files);
   }, [chatInputRef]);
 
-  const { isDragOver, handleDragEnter, handleDragOver, handleDragLeave, handleDrop } = useDragDrop(onDrop);
+  const { isDragOver, handleDragEnter, handleDragOver, handleDragLeave, handleDrop } = useDragDrop(onDrop, !previewOnly && Boolean(chatInputRef));
 
   const visibleMessages = messages.filter((m) => isMessageGroupAnchor(m) || m.role === "assistant");
   // Stable Map identity: `messages` doesn't change during streaming updates
@@ -1251,7 +1273,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
       projectId={projectId ?? undefined}
       uploadCwd={uploadCwd}
       ref={chatInputRef}
-      onSend={handleSend}
+      onSend={(message, images, filePaths) => void handleSend(message, images, true, filePaths)}
       onAbort={stopRun}
       stopLabel={stoppingCompaction ? t("chat.stopCompaction") : undefined}
       onFollowUp={agentRunning ? handleFollowUp : undefined}
@@ -1364,34 +1386,13 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
       onDrop={handleDrop}
     >
       {isDragOver && (
-        <div className="pointer-events-none absolute inset-0 z-50 flex animate-[drop-zone-in_0.15s_ease_both] items-center justify-center bg-[rgba(37,99,235,0.06)] backdrop-blur-[1px]">
-          <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-            {[0, 0.8, 1.6].map((delay) => (
-              <div
-                key={delay}
-                className="absolute h-[720px] w-[720px] rounded-full border-[1.5px] border-solid border-[rgba(37,99,235,0.5)] animate-[drop-ripple_2.4s_ease-out_infinite_backwards]"
-                style={{ transformOrigin: "center", animationDelay: `${delay}s` }}
-              />
-            ))}
+        <div className="pointer-events-none absolute inset-0 z-50 flex items-center justify-center bg-bg/65">
+          <div className="flex items-center gap-2 rounded-xl border border-border bg-bg-panel px-4 py-3 text-sm text-text shadow-sm">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+              <path d="M20.8 11.6 12 20.4a5.7 5.7 0 0 1-8-8l8.8-8.8a3.8 3.8 0 0 1 5.4 5.4l-8.8 8.8a1.9 1.9 0 1 1-2.7-2.7l8.1-8.1" />
+            </svg>
+            {t("chat.dropFiles")}
           </div>
-          <svg
-            width="280" height="280" viewBox="0 0 140 140" fill="none" xmlns="http://www.w3.org/2000/svg"
-            className="drop-shadow-[0_6px_18px_rgba(37,99,235,0.18)]"
-          >
-            <rect x="28" y="44" width="84" height="60" rx="8" fill="rgba(37,99,235,0.08)" stroke="rgba(37,99,235,0.50)" strokeWidth="1.8"/>
-            <path d="M36 100 L54 72 L68 88 L80 74 L104 100Z" fill="rgba(37,99,235,0.16)" stroke="rgba(37,99,235,0.40)" strokeWidth="1.4" strokeLinejoin="round"/>
-            <circle cx="96" cy="58" r="8" fill="rgba(37,99,235,0.22)" stroke="rgba(37,99,235,0.55)" strokeWidth="1.6"/>
-            <g stroke="rgba(37,99,235,0.45)" strokeWidth="1.4" strokeLinecap="round">
-              <line x1="96" y1="46" x2="96" y2="43"/>
-              <line x1="96" y1="70" x2="96" y2="73"/>
-              <line x1="84" y1="58" x2="81" y2="58"/>
-              <line x1="108" y1="58" x2="111" y2="58"/>
-              <line x1="87.5" y1="49.5" x2="85.4" y2="47.4"/>
-              <line x1="104.5" y1="66.5" x2="106.6" y2="68.6"/>
-              <line x1="104.5" y1="49.5" x2="106.6" y2="47.4"/>
-              <line x1="87.5" y1="66.5" x2="85.4" y2="68.6"/>
-            </g>
-          </svg>
         </div>
       )}
 
@@ -1412,11 +1413,12 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
         <NoticeShelf notices={notices} floating onPauseChange={setNoticePaused} />
       </div>
 
+      <WebCardHostContext.Provider value={webCardHostValue}>
       <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
         {extensionDialog ? (
           <ExtensionDialog key={extensionDialog.id} request={extensionDialog} onRespond={respondToExtensionUi} />
         ) : extensionCustomUi && (
-          <ExtensionCustomPanel key={extensionCustomUi.id} request={extensionCustomUi} onInput={sendExtensionCustomInput} />
+          <ExtensionCustomPanel key={extensionCustomUi.id} request={extensionCustomUi} sessionId={persistedSessionId} onInput={sendExtensionCustomInput} onAnswerCard={(requestId, value) => { void answerExtensionCustomUi(requestId, value); }} onMessageCard={(requestId, message) => { void sendExtensionCardMessage(requestId, message); }} onFallBackCard={(requestId) => { void fallbackExtensionCard(requestId); }} />
         )}
         {!isEmptyNew && <>
         <div
@@ -1533,8 +1535,61 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
 
               const rendered: ReactNode[] = [];
               const goalUnavailable = goalsEnabled && (goalLoading || goalLoadError);
-              for (let idx = 0; idx < timelineMessages.length;) {
+              const sideDividerIndex = sidePanel
+                ? timelineMessages.findLastIndex((message) => isSideQuestionDivider(message) || isSessionForkDivider(message))
+                : -1;
+              const inheritedSideMessages = sideDividerIndex > 0
+                ? timelineMessages.slice(0, sideDividerIndex).filter((message) => message.role === "user" || message.role === "assistant").length
+                : 0;
+              const startIdx = sideDividerIndex > 0 && inheritedSideMessages > 0 && !sideHistoryExpanded
+                ? sideDividerIndex
+                : 0;
+              for (let idx = startIdx; idx < timelineMessages.length;) {
+                if (isSideQuestionDivider(timelineMessages[idx])) {
+                  if (sidePanel && inheritedSideMessages > 0) {
+                    const toggleLabel = sideHistoryExpanded
+                      ? t("chat.hideParentHistory")
+                      : t("chat.showParentHistory", { count: inheritedSideMessages });
+                    rendered.push(
+                      <div key={getMessageKey(idx)} className="my-4 flex items-center gap-3 text-xs text-text-muted">
+                        <span aria-hidden="true" className="h-px flex-1 bg-border" />
+                        <button
+                          type="button"
+                          onClick={() => setSideHistoryExpanded((open) => !open)}
+                          aria-expanded={sideHistoryExpanded}
+                          className="rounded-full border border-border bg-bg-panel px-3 py-1 text-xs text-text-muted transition hover:bg-bg-hover hover:text-text"
+                        >
+                          {toggleLabel}
+                        </button>
+                        <span aria-hidden="true" className="h-px flex-1 bg-border" />
+                      </div>,
+                    );
+                  }
+                  idx += 1;
+                  continue;
+                }
                 if (isSessionForkDivider(timelineMessages[idx])) {
+                  if (sidePanel && inheritedSideMessages > 0 && idx === sideDividerIndex) {
+                    const toggleLabel = sideHistoryExpanded
+                      ? t("chat.hideParentHistory")
+                      : t("chat.showParentHistory", { count: inheritedSideMessages });
+                    rendered.push(
+                      <div key={getMessageKey(idx)} className="my-4 flex items-center gap-3 text-xs text-text-muted">
+                        <span aria-hidden="true" className="h-px flex-1 bg-border" />
+                        <button
+                          type="button"
+                          onClick={() => setSideHistoryExpanded((open) => !open)}
+                          aria-expanded={sideHistoryExpanded}
+                          className="rounded-full border border-border bg-bg-panel px-3 py-1 text-xs text-text-muted transition hover:bg-bg-hover hover:text-text"
+                        >
+                          {toggleLabel}
+                        </button>
+                        <span aria-hidden="true" className="h-px flex-1 bg-border" />
+                      </div>,
+                    );
+                    idx += 1;
+                    continue;
+                  }
                   const label = t("chat.forkOriginDivider");
                   if (!desktopSideConversation) rendered.push(
                     <div key={getMessageKey(idx)} role="separator" aria-label={label} className="my-6 flex items-center gap-3 text-xs text-text-muted">
@@ -1553,6 +1608,8 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                 while (endIdx < timelineMessages.length
                   && !startsUserTurn(timelineMessages[endIdx]) && !isSessionForkDivider(timelineMessages[endIdx])) endIdx += 1;
                 const endsAtFork = endIdx < timelineMessages.length && isSessionForkDivider(timelineMessages[endIdx]);
+                const sideIdx = timelineMessages.slice(userIdx + 1, endIdx).findIndex(isSideQuestionDivider);
+                if (sideIdx >= 0) endIdx = userIdx + 1 + sideIdx;
                 const isLatestTurn = userIdx === lastTurnStartIdx;
                 const isLiveTurn = !endsAtFork && (agentRunning || streamState.isStreaming) && isLatestTurn;
                 const hasCompleteHistory = hasTurnStart || !hasEarlierMessages;
@@ -1987,6 +2044,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
         )}
         <ExtensionStatusBar statuses={extensionStatuses} widgets={extensionWidgets} />
       </div>
+      </WebCardHostContext.Provider>
       {isEmptyNew && <div className="min-h-0 flex-1" />}
     </div>
   );
@@ -2447,21 +2505,55 @@ type ExtensionCustomRequest = Extract<ExtensionUiRequest, { method: "custom" }>;
 
 function ExtensionCustomPanel({
   request,
+  sessionId,
   onInput,
+  onAnswerCard,
+  onMessageCard,
+  onFallBackCard,
 }: {
   request: ExtensionCustomRequest;
+  sessionId?: string;
   onInput: (request: ExtensionCustomRequest, data: string) => void;
+  onAnswerCard?: (requestId: string, value: unknown) => void;
+  onMessageCard?: (requestId: string, message: unknown) => void;
+  onFallBackCard?: (requestId: string) => void;
 }) {
   const { t } = useI18n();
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const composingRef = useRef(false);
   const [collapsed, setCollapsed] = useState(false);
+  const [webCardFailed, setWebCardFailed] = useState(false);
   const displayLines = normalizeCustomPanelLines(request.lines);
   const summary = displayLines.find((line) => line.trim())?.trim();
 
   useEffect(() => {
     if (!collapsed) inputRef.current?.focus();
   }, [collapsed]);
+
+  // Tool-claimed custom UI is rendered inline inside its PluginToolCard.
+  if (request.webCard?.kind === "tool") return null;
+
+  if (
+    request.webCard?.kind === "command"
+    && !webCardFailed
+    && sessionId
+    && onAnswerCard
+    && onMessageCard
+    && onFallBackCard
+  ) {
+    return (
+      <PluginUiCard
+        sessionId={sessionId}
+        requestId={request.id}
+        props={request.webCard.props}
+        placement={request.webCard.placement}
+        onAnswer={onAnswerCard}
+        onMessage={onMessageCard}
+        onFallBack={onFallBackCard}
+        onFailed={() => setWebCardFailed(true)}
+      />
+    );
+  }
 
   return (
     <div

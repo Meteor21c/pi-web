@@ -1,5 +1,6 @@
 import type { AgentMessage, AssistantContentBlock, AssistantMessage, ThinkingContent, ToolCallContent, UserMessage } from "./types";
 import type { GoalOutcomeStatus, SessionGoal } from "./session-goal-types";
+import { IMAGE_HINT_SUFFIX, readSavedImageAttachmentParagraph, splitFileAttachmentPaths } from "./file-attachments";
 
 interface DisplayOptions {
   isStreaming?: boolean;
@@ -18,38 +19,32 @@ export function startsUserTurn(message: AgentMessage): boolean {
   return message.role === "user" && !message.isSteering;
 }
 
-const IMAGE_HINT_SUFFIX = /(^|\r?\n\r?\n)(\[Image[^\r\n]*\](?:\r?\n\[Image[^\r\n]*\])*)$/;
 const IMAGE_RESIZE_NOTE = /^\[Image: original \d+x\d+, displayed at \d+x\d+\. Multiply coordinates by \d+\.\d{2} to map to original image\.\]$/;
-const ATTACHMENT_PARAGRAPH = /(?:^|\r?\n\r?\n)([^\r\n]+)$/;
-const FILE_MENTION = /@(?:"([^"]+)"|([^\s"]+))/g;
-const ABSOLUTE_PATH = /^(?:\/|[a-z]:[\\/]|\\\\)/i;
-const SAVED_IMAGE_PATH = /[\\/]meteoragent-attachments[\\/]image-[a-z\d]{6,}[\\/][^\\/]+$/i;
 
-export function getUserMessageDisplay(message: UserMessage): { text: string; imagePaths: string[] } {
-  if (typeof message.content === "string") return { text: message.content, imagePaths: [] };
-  const text = message.content.filter((block) => block.type === "text").map((block) => block.text).join("\n");
-  if (!message.content.some((block) => block.type === "image")) return { text, imagePaths: [] };
+export function getUserMessageDisplay(message: UserMessage): { text: string; imagePaths: string[]; filePaths?: string[] } {
+  const stored = typeof message.content === "string" ? message.content
+    : message.content.filter((block) => block.type === "text").map((block) => block.text).join("\n");
+  const { text, filePaths } = splitFileAttachmentPaths(stored);
+  const fileMetadata = filePaths.length ? { filePaths } : {};
+  if (typeof message.content === "string" || !message.content.some((block) => block.type === "image")) {
+    return { text, imagePaths: [], ...fileMetadata };
+  }
 
-  // The model-facing prompt can end with Magent's saved-image locations, then Pi's image notes.
+  // Saved-image locations and Pi's image notes remain separate from other attachments.
   const hints = IMAGE_HINT_SUFFIX.exec(text);
   const beforeHints = hints ? text.slice(0, hints.index) : text;
-  const paragraph = ATTACHMENT_PARAGRAPH.exec(beforeHints);
-  const mentions = paragraph ? [...paragraph[1].matchAll(FILE_MENTION)] : [];
-  const paths = mentions.map((match) => match[1] ?? match[2]);
-  const hasAttachmentPaths = paragraph && paths.length > 0
-    && mentions.map((match) => match[0]).join(" ") === paragraph[1]
-    && paths.every((path) => ABSOLUTE_PATH.test(path) && SAVED_IMAGE_PATH.test(path));
-  let visibleText = hasAttachmentPaths ? beforeHints.slice(0, paragraph.index) : beforeHints;
+  const imageAttachments = readSavedImageAttachmentParagraph(beforeHints);
+  let visibleText = imageAttachments ? beforeHints.slice(0, imageAttachments.index) : beforeHints;
   if (hints) {
     const [, separator, notes] = hints;
     const lines = notes.split(/\r?\n/);
     const visible = lines.filter((line) => !IMAGE_RESIZE_NOTE.test(line));
     if (visible.length) {
-      if (visibleText || !hasAttachmentPaths) visibleText += separator;
+      if (visibleText || (!imageAttachments && !filePaths.length)) visibleText += separator;
       visibleText += visible.length === lines.length ? notes : visible.join("\n");
     }
   }
-  return { text: visibleText, imagePaths: hasAttachmentPaths ? paths : [] };
+  return { text: visibleText, imagePaths: imageAttachments?.paths ?? [], ...fileMetadata };
 }
 
 export function getUserMessageText(message: UserMessage): string {

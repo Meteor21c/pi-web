@@ -23,7 +23,7 @@ import { resolveDirentIsDirectory } from "@/lib/file-dirent";
 import { ORIGINAL_IMAGE_DIRECTORY } from "@/lib/image-attachments";
 import { sessionProjectId } from "@/lib/project-store";
 import { isFilePathReferencedBySession } from "@/lib/session-file-references";
-import { isApiRequestAllowed } from "@/lib/request-security";
+import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security";
 import {
   availableUploadFileName,
   inspectUploadTargets,
@@ -34,6 +34,12 @@ import { parseFormDataWithinLimit, RequestBodyTooLargeError } from "@/lib/bounde
 import { filePathFromApiSegments, samePath } from "@/lib/paths";
 import { readTextPreviewChunk } from "@/lib/text-preview";
 import { deleteProjectFile } from "@/lib/file-mutations";
+import {
+  inspectEditableFile,
+  MAX_TEXT_EDIT_REQUEST_BYTES,
+  TextEditError,
+  writeEditedTextFile,
+} from "@/lib/text-edit";
 
 const IGNORED_NAMES = new Set([
   "node_modules", ".git", ".next", "dist", "build", "__pycache__",
@@ -48,6 +54,7 @@ type FileRequestType = typeof FILE_REQUEST_TYPES[number];
 const FILE_REQUEST_TYPE_SET = new Set<string>(FILE_REQUEST_TYPES);
 const MAX_UPLOAD_FILE_BYTES = 25 * 1024 * 1024;
 const MAX_UPLOAD_TOTAL_BYTES = 100 * 1024 * 1024;
+const UPLOAD_FILE_TOO_LARGE = "Each upload must be 25MB or smaller";
 // Multipart boundaries and headers are not file bytes, but must be bounded too.
 const MAX_UPLOAD_REQUEST_BYTES = MAX_UPLOAD_TOTAL_BYTES + 1024 * 1024;
 
@@ -170,14 +177,15 @@ export async function POST(
       throw error;
     }
     const files = formData.getAll("files").filter((entry): entry is File => typeof entry !== "string");
-    if (files.some((file) => file.size > MAX_UPLOAD_FILE_BYTES)) {
-      return NextResponse.json({ error: "Each upload must be 25MB or smaller" }, { status: 413 });
+    const oversized = files.filter((file) => file.size > MAX_UPLOAD_FILE_BYTES);
+    if (oversized.length && (strategy !== "rename" || oversized.length === files.length)) {
+      return NextResponse.json({ error: UPLOAD_FILE_TOO_LARGE }, { status: 413 });
     }
     if (files.reduce((total, file) => total + file.size, 0) > MAX_UPLOAD_TOTAL_BYTES) {
       return NextResponse.json({ error: "Uploads must total 100MB or less" }, { status: 413 });
     }
     const fileNames = files.map((file) => file.name);
-    const validationError = validateUploadFileNames(fileNames);
+    const validationError = validateUploadFileNames(fileNames, strategy);
     if (validationError) {
       return NextResponse.json({ error: validationError }, { status: 400 });
     }
@@ -204,12 +212,10 @@ export async function POST(
     const reservedNames = new Set(fileNames);
 
     for (const file of files) {
-      reservedNames.delete(file.name);
-      const uploadName = strategy === "rename"
-        ? availableUploadFileName(directory, file.name, reservedNames)
-        : file.name;
-      reservedNames.add(uploadName);
-      const destination = path.join(directory, uploadName);
+      if (file.size > MAX_UPLOAD_FILE_BYTES) {
+        errors.push({ name: file.name, error: UPLOAD_FILE_TOO_LARGE });
+        continue;
+      }
       if (conflictSet.has(file.name) && strategy === "skip") {
         skipped.push(file.name);
         continue;
@@ -233,7 +239,7 @@ export async function POST(
       }
       if (strategy === "overwrite" && conflictSet.has(file.name)) {
         try {
-          fs.unlinkSync(destination);
+          fs.unlinkSync(path.join(directory, file.name));
         } catch (error) {
           errors.push({ name: file.name, error: error instanceof Error ? error.message : String(error) });
           continue;
@@ -241,7 +247,12 @@ export async function POST(
       }
 
       try {
-        fs.writeFileSync(destination, bytes, { flag: "wx" });
+        reservedNames.delete(file.name);
+        const uploadName = strategy === "rename"
+          ? availableUploadFileName(directory, file.name, reservedNames)
+          : file.name;
+        fs.writeFileSync(path.join(directory, uploadName), bytes, { flag: "wx" });
+        reservedNames.add(uploadName);
         uploaded.push(uploadName);
       } catch (error) {
         errors.push({ name: file.name, error: error instanceof Error ? error.message : String(error) });
@@ -549,7 +560,12 @@ export async function GET(
         });
       }
       const language = getLanguage(filePath);
-      return NextResponse.json({ ...chunk, language, size: stat.size });
+      const edit = offset === 0 && !chunk.truncated
+        ? (allowedAsAttachment || allowedBySessionReference
+          ? { editable: false as const, reason: "access" as const }
+          : inspectEditableFile(filePath, allowedRoots))
+        : undefined;
+      return NextResponse.json({ ...chunk, language, size: stat.size, ...(edit ? { edit } : {}) });
     }
 
     if (type === "download") {
@@ -723,6 +739,51 @@ export async function GET(
 
     return NextResponse.json({ entries, path: filePath });
   } catch (error) {
+    return NextResponse.json({ error: String(error) }, { status: 500 });
+  }
+}
+
+export async function PUT(
+  request: NextRequest,
+  { params }: { params: Promise<{ path: string[] }> },
+) {
+  if (!isApiRequestAllowed(request)) {
+    return NextResponse.json({ error: "Untrusted API request" }, { status: 403 });
+  }
+  if (!hasJsonContentType(request)) {
+    return NextResponse.json({ error: "Content-Type must be application/json" }, { status: 415 });
+  }
+
+  try {
+    const rawText = await request.text();
+    if (Buffer.byteLength(rawText, "utf8") > MAX_TEXT_EDIT_REQUEST_BYTES) {
+      return NextResponse.json({ error: "File too large to edit in place" }, { status: 413 });
+    }
+    let body: { content?: unknown; text?: unknown; expectedHash?: unknown; base?: unknown } | null = null;
+    try {
+      body = JSON.parse(rawText) as { content?: unknown; text?: unknown; expectedHash?: unknown; base?: unknown };
+    } catch {
+      return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
+    }
+
+    const { path: segments } = await params;
+    const filePath = filePathFromApiSegments(segments);
+    const projectId = request.nextUrl.searchParams.get("projectId") ?? undefined;
+    const allowedRoots = await getAllowedFileRoots(projectId);
+    const result = writeEditedTextFile(
+      filePath,
+      body?.content ?? body?.text,
+      body?.expectedHash ?? body?.base,
+      allowedRoots,
+    );
+    return NextResponse.json(result);
+  } catch (error) {
+    if (error instanceof TextEditError) {
+      return NextResponse.json(
+        { error: error.message, ...(error.details ?? {}) },
+        { status: error.status },
+      );
+    }
     return NextResponse.json({ error: String(error) }, { status: 500 });
   }
 }

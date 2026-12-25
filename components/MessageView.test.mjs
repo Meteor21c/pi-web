@@ -20,6 +20,7 @@ const {
 } = await jiti.import("./MessageView.tsx");
 const { I18nProvider } = await jiti.import("@/hooks/useI18n");
 const { getAssistantTimelineSegments, splitFinalAssistantBlocks } = await jiti.import("@/lib/message-display");
+const { appendFileAttachmentPaths } = await jiti.import("@/lib/file-attachments");
 
 function renderMessage(message, props = {}) {
   return renderToStaticMarkup(
@@ -492,6 +493,19 @@ test("renders user-message image previews without showing the saved attachment p
   assert.match(html, /<img[^>]+src="data:image\/png;base64,YWJj"/);
   assert.match(html, /inspect this/);
   assert.doesNotMatch(html, /meteoragent-attachments/);
+});
+
+test("shows a file-only user message as a filename with a preview action", () => {
+  const html = renderMessage({
+    role: "user",
+    content: appendFileAttachmentPaths("", ["C:\\Work\\Project Assets\\合同 2026.pdf"]),
+  }, { onOpenFile() {} });
+
+  assert.match(html, /<button[^>]+title="合同 2026\.pdf"/);
+  assert.match(html, />合同 2026\.pdf<\/span>/);
+  assert.doesNotMatch(html, /meteoragent-file-attachments/);
+  assert.doesNotMatch(html, /Project Assets/);
+  assert.doesNotMatch(html, /markdown-user-message/);
 });
 
 test("renders assistant images instead of dropping the image content block", () => {

@@ -1,6 +1,7 @@
 export const SETTINGS_SECTION_VALUES = [
   "general",
   "models",
+  "mcp",
   "skills",
   "agents",
   "plugins",
@@ -58,7 +59,7 @@ function readState(storage: StorageLike): SettingsNavigationState {
 }
 
 function selectionKey(section: SettingsDetailSection, cwd?: string | null): string | null {
-  if (section === "models" || section === "prompts") return section;
+  if (section === "models" || section === "prompts" || section === "mcp") return section;
   return cwd ? JSON.stringify([section, cwd]) : null;
 }
 

@@ -228,3 +228,14 @@ test("uses an SVG description when no title or aria-label is provided", () => {
   const html = renderMarkdown('<svg xmlns="http://www.w3.org/2000/svg"><desc>一只在秋日林道骑车的鹈鹕</desc><rect width="10" height="10" /></svg>');
   assert.match(html, /一只在秋日林道骑车的鹈鹕/);
 });
+
+test("renders fenced diff blocks through the structured patch view", () => {
+  const diff = "```diff\n--- a/app.ts\n+++ b/app.ts\n@@ -1,2 +1,2 @@\n-const oldVal = 1;\n+const newVal = 2;\n keep();\n```";
+  const html = renderMarkdown(diff);
+  assert.match(html, /markdown-diff-block/);
+  assert.match(html, /app\.ts/);
+  assert.match(html, /markdown-diff-line is-removed/);
+  assert.match(html, /markdown-diff-line is-added/);
+  assert.match(html, /\+1/);
+  assert.match(html, /-1/);
+});

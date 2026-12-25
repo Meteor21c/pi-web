@@ -6,6 +6,7 @@
  * `next build` 的 route 类型校验失败（tsc --noEmit 不覆盖此约束）。
  */
 import { getRelayBaseUrl, RELAY_MODELS_ENDPOINT } from "./relay-config";
+import { METEORAGENT_USER_AGENT } from "./meteoragent-brand";
 import { sanitizeBaseUrlOverride } from "./relay-config-save";
 import { readUpstreamModelCapabilities } from "./model-capabilities";
 import type { RelayModelUpstreamMetadata } from "./relay-models";
@@ -51,7 +52,7 @@ export async function testRelayConnection(
   try {
     const res = await fetch(url, {
       method: "GET",
-      headers: { Authorization: `Bearer ${apiKey.trim()}` },
+      headers: { Authorization: `Bearer ${apiKey.trim()}`, "User-Agent": METEORAGENT_USER_AGENT },
       cache: "no-store",
       signal: AbortSignal.timeout(15_000),
       redirect: "error",

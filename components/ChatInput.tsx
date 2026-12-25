@@ -24,10 +24,11 @@ import {
   type AttachedImage,
 } from "@/lib/image-attachments";
 import {
-  buildEntriesFromFiles, buildAtInsertText, buildFileAtMentionsText, extractAtQuery, filterFileEntries,
+  buildEntriesFromFiles, buildAtInsertText, filterFileEntries, nextAtQuery,
   type AtQueryMatch, type FileIndexEntry,
 } from "@/lib/file-fuzzy";
-import { encodeFilePathForApi, joinFilePath, withProjectQuery } from "@/lib/file-paths";
+import { encodeFilePathForApi, getFileName, joinFilePath, withProjectQuery } from "@/lib/file-paths";
+import { getTransferredFiles } from "@/hooks/useDragDrop";
 import { FolderIcon, getFileIcon } from "./FileIcons";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useI18n } from "@/hooks/useI18n";
@@ -49,10 +50,10 @@ interface ComposerUploadResponse {
 }
 
 interface Props {
-  onSend: (message: string, images?: AttachedImage[]) => void;
+  onSend: (message: string, images?: AttachedImage[], filePaths?: string[]) => void;
   onAbort: () => void;
   stopLabel?: string;
-  onFollowUp?: (message: string, images?: AttachedImage[]) => void;
+  onFollowUp?: (message: string, images?: AttachedImage[], filePaths?: string[]) => void;
   isStreaming: boolean;
   submissionDisabled?: boolean;
   /** Text-only composer without the session controls or outer spacing. */
@@ -112,9 +113,9 @@ export interface ChatInputHandle {
   insertText: (text: string) => void;
   insertIfEmpty: (text: string) => void;
   replaceMessage: (message: UserMessage) => void;
-  addImages: (files: File[]) => void;
+  addFiles: (files: File[]) => void;
   rekeyDraft: (previousKey: string, nextKey: string) => void;
-  restoreSubmission: (text: string, images?: ChatDraftImage[], targetDraftKey?: string) => void;
+  restoreSubmission: (text: string, images?: ChatDraftImage[], targetDraftKey?: string, filePaths?: string[]) => void;
 }
 
 const COMPOSITION_END_ENTER_GRACE_MS = 100;
@@ -252,6 +253,7 @@ const BUILTIN_SLASH_COMMANDS: BuiltinSlashCommand[] = [
   { name: "reload", description: "chat.commandReload", source: "builtin" },
   { name: "name", description: "chat.commandName", source: "builtin" },
   { name: "session", description: "chat.commandSession", source: "builtin", availableWhileStreaming: true },
+  { name: "mcp", description: "chat.commandMcp", source: "builtin", availableWhileStreaming: true },
   { name: "copy", description: "chat.commandCopy", source: "builtin", availableWhileStreaming: true },
   { name: "clone", description: "chat.commandClone", source: "builtin" },
 ];
@@ -557,7 +559,7 @@ function QueuedMessageRow({ item, busy, canSteer, onAction }: {
   onAction?: (id: string, action: QueueAction) => void;
 }) {
   const { t } = useI18n();
-  const { id, kind, text, imageCount } = item;
+  const { id, kind, text, imageCount, fileCount = 0 } = item;
   const steering = kind === "steer";
   const statusColor = steering ? "var(--warning-text, #a16207)" : "var(--accent)";
   const imageLabel = imageCount > 0 ? t("chat.queuedImages", { count: imageCount }) : null;
@@ -574,6 +576,7 @@ function QueuedMessageRow({ item, busy, canSteer, onAction }: {
           </strong>
           {text && <span className="truncate text-text" title={text}>{text}</span>}
           {imageLabel && <span className="shrink-0 text-text-muted">{imageLabel}</span>}
+          {fileCount > 0 && <span className="shrink-0 text-text-muted">{t("chat.queuedFiles", { count: fileCount })}</span>}
         </div>
         <small className="mt-0.5 block text-text-muted">
           {steering ? t("chat.steeringCurrentHint") : t("chat.followUpQueuedHint")}
@@ -715,28 +718,27 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
   const [attachedImages, setAttachedImages] = useState<AttachedImage[]>(() => (
     draftKey ? draftImagesToAttachedImages(getDraft(draftKey)?.images) : []
   ));
-  const [fileUploadStatus, setFileUploadStatus] = useState<{
-    phase: "idle" | "uploading" | "success" | "error";
-    message?: string;
-  }>({ phase: "idle" });
+  const [attachedFiles, setAttachedFiles] = useState<string[]>(() => draftKey ? getDraft(draftKey)?.filePaths ?? [] : []);
+  const [pendingFileUploads, setPendingFileUploads] = useState(0);
+  const [fileUploadError, setFileUploadError] = useState<string | null>(null);
   const [savingImages, setSavingImages] = useState(false);
   const [imageSaveFailed, setImageSaveFailed] = useState(false);
   const [queueActionPending, setQueueActionPending] = useState(false);
   const tooManyImages = attachedImages.length > MAX_ATTACHED_IMAGES;
-  const attachmentsUploading = savingImages || fileUploadStatus.phase === "uploading";
-  const uploadStatus = savingImages
-    ? { phase: "uploading", message: t("chat.savingImages") }
-    : !attachmentsUploading && (tooManyImages || imageSaveFailed)
-      ? { phase: "error", message: tooManyImages
-        ? t("chat.tooManyAttachedImages", { count: MAX_ATTACHED_IMAGES })
-        : t("chat.imageSaveFailed") }
-      : fileUploadStatus;
+  const attachmentsUploading = savingImages || pendingFileUploads > 0;
+  const uploadMessage = savingImages ? t("chat.savingImages") : t("chat.uploadingFiles");
+  const attachmentError = [
+    fileUploadError,
+    tooManyImages ? t("chat.tooManyAttachedImages", { count: MAX_ATTACHED_IMAGES }) : null,
+    imageSaveFailed ? t("chat.imageSaveFailed") : null,
+  ].filter(Boolean).join("\n");
   const queueItems: QueuedInput[] = queuedMessages?.items ?? [
     ...(queuedMessages?.steering ?? []).map((text): QueuedInput => ({ kind: "steer", text, imageCount: 0 })),
     ...(queuedMessages?.followUp ?? []).map((text): QueuedInput => ({ kind: "followUp", text, imageCount: 0 })),
   ];
   const trimmedValue = value.trimStart();
-  const bashMode = attachedImages.length === 0 && trimmedValue.startsWith("!");
+  const hasAttachments = attachedImages.length > 0 || attachedFiles.length > 0;
+  const bashMode = !hasAttachments && trimmedValue.startsWith("!");
   const bashExcluded = bashMode && trimmedValue.startsWith("!!");
   const [slashMenuOpen, setSlashMenuOpen] = useState(false);
   const [slashActiveIndex, setSlashActiveIndex] = useState(0);
@@ -776,10 +778,14 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
   const draftKeyRef = useRef(draftKey);
   const valueRef = useRef(value);
   const attachedImagesRef = useRef(attachedImages);
+  const attachedFilesRef = useRef(attachedFiles);
   const pendingImageCountRef = useRef(0);
+  const pendingFileUploadsRef = useRef(0);
+  const fileUploadTailRef = useRef(Promise.resolve());
   const composerMountedRef = useRef(false);
   valueRef.current = value;
   attachedImagesRef.current = attachedImages;
+  attachedFilesRef.current = attachedFiles;
 
   useImperativeHandle(ref, () => ({
     insertIfEmpty(text: string) {
@@ -799,12 +805,17 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
     replaceMessage(message: UserMessage) {
       const ta = textareaRef.current;
       const current = ta ? ta.value : value;
-      if (!canRestoreUserMessage(current, attachedImagesRef.current.length, pendingImageCountRef.current)) return;
+      if (!canRestoreUserMessage(
+        current, attachedImagesRef.current.length + attachedFilesRef.current.length,
+        pendingImageCountRef.current + pendingFileUploadsRef.current,
+      )) return;
 
-      const { text: restoredText, imagePaths } = getUserMessageDisplay(message);
+      const { text: restoredText, imagePaths, filePaths } = getUserMessageDisplay(message);
       const restoredImages = draftImagesToAttachedImages(getUserMessageDraftImages(message, imagePaths));
       valueRef.current = restoredText;
       attachedImagesRef.current = restoredImages;
+      attachedFilesRef.current = filePaths ?? [];
+      setAttachedFiles(attachedFilesRef.current);
       setValue(restoredText);
       setAtQuery(null);
       setHistoryMenuOpen(false);
@@ -812,6 +823,51 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
         prev.forEach(revokeImagePreview);
         return restoredImages;
       });
+      // Also hydrate URL-deferred historical user images so editing preserves them.
+      if (Array.isArray(message.content)) {
+        const imageBlocks = message.content.filter((block) => block.type === "image");
+        const urlEntries = imageBlocks.flatMap((block, index) => (
+          block.source?.type === "url" && typeof block.source.url === "string"
+            ? [{ url: block.source.url, mimeType: block.source.media_type ?? "image/png", filePath: imagePaths.length === imageBlocks.length ? imagePaths[index] : undefined }]
+            : []
+        ));
+        if (urlEntries.length > 0) {
+          const targetDraftKey = draftKeyRef.current;
+          void Promise.all(urlEntries.map(async (entry) => {
+            try {
+              const res = await fetch(entry.url);
+              if (!res.ok) return null;
+              const blob = await res.blob();
+              const dataUrl = await new Promise<string>((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = () => resolve(String(reader.result ?? ""));
+                reader.onerror = () => reject(reader.error);
+                reader.readAsDataURL(blob);
+              });
+              const comma = dataUrl.indexOf(",");
+              if (comma < 0) return null;
+              const draft: ChatDraftImage = {
+                data: dataUrl.slice(comma + 1),
+                mimeType: blob.type || entry.mimeType,
+                ...(entry.filePath ? { filePath: entry.filePath } : {}),
+              };
+              return isBase64ImageWithinLimits(draft) ? draft : null;
+            } catch {
+              return null;
+            }
+          })).then((loaded) => {
+            if (draftKeyRef.current !== targetDraftKey) return;
+            const valid = loaded.filter((item): item is ChatDraftImage => item !== null);
+            if (valid.length === 0) return;
+            const hydrated = draftImagesToAttachedImages(valid);
+            setAttachedImages((prev) => {
+              const next = [...prev, ...hydrated];
+              attachedImagesRef.current = next;
+              return next;
+            });
+          });
+        }
+      }
       requestAnimationFrame(() => {
         if (!ta) return;
         ta.focus();
@@ -829,9 +885,12 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
       const currentDraft = {
         value: valueRef.current,
         images: attachedImagesRef.current.map(toChatDraftImage),
+        filePaths: attachedFilesRef.current,
       };
       const moved = rekeyStoredDraft(previousKey, nextKey, currentDraft) ?? { value: "", images: [] };
       const unchanged = moved.value === currentDraft.value
+        && (moved.filePaths ?? []).length === currentDraft.filePaths.length
+        && currentDraft.filePaths.every((filePath, index) => filePath === moved.filePaths?.[index])
         && moved.images.length === currentDraft.images.length
         && moved.images.every((image, index) => (
           image.data === currentDraft.images[index]?.data
@@ -843,6 +902,8 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
       const movedImages = draftImagesToAttachedImages(moved.images);
       valueRef.current = moved.value;
       attachedImagesRef.current = movedImages;
+      attachedFilesRef.current = moved.filePaths ?? [];
+      setAttachedFiles(attachedFilesRef.current);
       setValue(moved.value);
       setAttachedImages((current) => {
         current.forEach(revokeImagePreview);
@@ -851,8 +912,8 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
       setAtQuery(null);
       setHistoryMenuOpen(false);
     },
-    restoreSubmission(text: string, images?: ChatDraftImage[], targetDraftKey?: string) {
-      if (!text.trim() && !images?.length) return;
+    restoreSubmission(text: string, images?: ChatDraftImage[], targetDraftKey?: string, filePaths?: string[]) {
+      if (!text.trim() && !images?.length && !filePaths?.length) return;
 
       // clearInput is queued before the submission handler runs. Compose with
       // that queued state so a fast rejection cannot observe stale DOM text and
@@ -870,6 +931,8 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
         targetsCurrentComposer
           ? attachedImagesRef.current.map(toChatDraftImage)
           : (storedDraft?.images ?? []),
+        filePaths,
+        targetsCurrentComposer ? attachedFilesRef.current : storedDraft?.filePaths,
       );
       // The first optimistic message switches ChatWindow out of its empty-state
       // layout and remounts this component. Persist synchronously so recovery is
@@ -883,6 +946,8 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
       // functional updates below, so update the imperative snapshot first.
       valueRef.current = restoredDraft.value;
       attachedImagesRef.current = restoredImages;
+      attachedFilesRef.current = restoredDraft.filePaths ?? [];
+      setAttachedFiles(attachedFilesRef.current);
       setValue((current) => {
         const restored = mergeRestoredSubmissionText(text, current);
         valueRef.current = restored;
@@ -931,8 +996,8 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
         ta.style.height = `${Math.min(ta.scrollHeight, 200)}px`;
       });
     },
-    addImages(files: File[]) {
-      processImageFiles(files);
+    addFiles(files: File[]) {
+      processComposerFiles(files);
     },
   }));
 
@@ -977,83 +1042,70 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
     }
   }, [compact]);
 
-  const appendUploadedFileMentions = useCallback((fileNames: string[]) => {
-    if (!fileNames.length) return;
-    const mentions = buildFileAtMentionsText(fileNames);
-    setValue((current) => {
-      const separator = current && !/\s$/.test(current) ? " " : "";
-      const next = `${current}${separator}${mentions}`;
-      valueRef.current = next;
-      return next;
-    });
-    // Force the next @ lookup to include the files that were just uploaded.
-    fileIndexMetaRef.current = null;
-    setFileIndex(null);
-    setAtQuery(null);
-    requestAnimationFrame(() => {
-      const textarea = textareaRef.current;
-      if (!textarea) return;
-      textarea.focus();
-      textarea.setSelectionRange(textarea.value.length, textarea.value.length);
-      textarea.style.height = "auto";
-      textarea.style.height = `${Math.min(textarea.scrollHeight, 200)}px`;
-    });
-  }, []);
-
-  const uploadProjectFiles = useCallback(async (files: File[]) => {
+  const uploadProjectFiles = useCallback((files: File[]) => {
     if (!files.length) return;
     const targetDirectory = uploadCwd === undefined ? cwd : uploadCwd;
     if (!targetDirectory) {
-      setFileUploadStatus({ phase: "error", message: t("chat.fileUploadNeedsProject") });
+      setFileUploadError(t("chat.fileUploadNeedsProject"));
       return;
     }
 
     const targetDraftKey = draftKeyRef.current;
-    setFileUploadStatus({ phase: "uploading", message: t("chat.uploadingFiles") });
-    try {
-      const formData = new FormData();
-      files.forEach((file) => formData.append("files", file, file.name));
-      const response = await fetch(
-        withProjectQuery(`/api/files/${encodeFilePathForApi(targetDirectory)}?type=upload&conflict=rename`, projectId),
-        { method: "POST", body: formData },
-      );
-      const data = await response.json().catch(() => ({})) as ComposerUploadResponse;
-      if (!response.ok) {
-        throw new Error(data.error ?? t("chat.fileUploadFailed"));
+    const isCurrentDraft = () => composerMountedRef.current && draftKeyRef.current === targetDraftKey;
+    const reportError = (message: string) => {
+      if (isCurrentDraft()) setFileUploadError((current) => current ? `${current}\n${message}` : message);
+    };
+    if (pendingFileUploadsRef.current === 0) setFileUploadError(null);
+    setPendingFileUploads(++pendingFileUploadsRef.current);
+    const upload = async () => {
+      try {
+        const formData = new FormData();
+        files.forEach((file) => formData.append("files", file, file.name));
+        const response = await fetch(
+          withProjectQuery(`/api/files/${encodeFilePathForApi(targetDirectory)}?type=upload&conflict=rename`, projectId),
+          { method: "POST", body: formData },
+        );
+        const data = await response.json().catch(() => ({})) as ComposerUploadResponse;
+        if (!response.ok) throw new Error(data.error ?? t("chat.fileUploadFailed"));
+
+        const uploaded = (data.uploaded ?? []).map((name) => joinFilePath(targetDirectory, name));
+        if (!isCurrentDraft()) {
+          if (targetDraftKey && uploaded.length) restoreDraftSubmission(targetDraftKey, "", undefined, uploaded);
+          return;
+        }
+
+        if (uploaded.length) {
+          attachedFilesRef.current = [...new Set([...attachedFilesRef.current, ...uploaded])];
+          setAttachedFiles(attachedFilesRef.current);
+          fileIndexMetaRef.current = null;
+          setFileIndex(null);
+        }
+        if (data.errors?.length) reportError(data.errors.map((item) => `${item.name}: ${item.error}`).join("\n"));
+      } catch (error) {
+        reportError(error instanceof Error ? error.message : t("chat.fileUploadFailed"));
+      } finally {
+        pendingFileUploadsRef.current -= 1;
+        if (composerMountedRef.current) setPendingFileUploads(pendingFileUploadsRef.current);
       }
-      const uploaded = (data.uploaded ?? []).map((name) => projectId ? joinFilePath(targetDirectory, name) : name);
-      if (!composerMountedRef.current || draftKeyRef.current !== targetDraftKey) {
-        if (targetDraftKey && uploaded.length) restoreDraftSubmission(targetDraftKey, buildFileAtMentionsText(uploaded));
-        return;
-      }
-      appendUploadedFileMentions(uploaded);
-      const failures = data.errors ?? [];
-      if (failures.length > 0) {
-        setFileUploadStatus({
-          phase: "error",
-          message: failures.map((item) => `${item.name}: ${item.error}`).join("\n"),
-        });
-      } else {
-        setFileUploadStatus({
-          phase: "success",
-          message: t("chat.filesAdded", { count: uploaded.length }),
-        });
-      }
-    } catch (error) {
-      if (!composerMountedRef.current || draftKeyRef.current !== targetDraftKey) return;
-      setFileUploadStatus({
-        phase: "error",
-        message: error instanceof Error ? error.message : t("chat.fileUploadFailed"),
-      });
-    }
-  }, [appendUploadedFileMentions, cwd, projectId, t, uploadCwd]);
+    };
+    // Serial writes keep separate drag/paste batches from choosing the same destination name.
+    fileUploadTailRef.current = fileUploadTailRef.current.then(upload);
+  }, [cwd, projectId, t, uploadCwd]);
 
   const processComposerFiles = useCallback((files: File[]) => {
     if (compact || files.length === 0) return;
-    const images = files.filter((file) => file.type.startsWith("image/"));
-    const projectFiles = files.filter((file) => !file.type.startsWith("image/"));
-    if (images.length > 0) void processImageFiles(images);
-    if (projectFiles.length > 0) void uploadProjectFiles(projectFiles);
+    const images: File[] = [];
+    const projectFiles: File[] = [];
+    const imageSlots = MAX_ATTACHED_IMAGES - attachedImagesRef.current.length - pendingImageCountRef.current;
+    for (const file of files) {
+      if (file.type.startsWith("image/") && file.size <= MAX_ATTACHED_IMAGE_BYTES && images.length < imageSlots) {
+        images.push(file);
+      } else {
+        projectFiles.push(file);
+      }
+    }
+    if (images.length) void processImageFiles(images);
+    uploadProjectFiles(projectFiles);
   }, [compact, processImageFiles, uploadProjectFiles]);
 
   const removeImage = useCallback((index: number) => {
@@ -1064,6 +1116,11 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
       attachedImagesRef.current = next;
       return next;
     });
+  }, []);
+
+  const removeFile = useCallback((filePath: string) => {
+    attachedFilesRef.current = attachedFilesRef.current.filter((path) => path !== filePath);
+    setAttachedFiles(attachedFilesRef.current);
   }, []);
 
   const clearImages = useCallback(() => {
@@ -1079,11 +1136,13 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
     setValue("");
     setAtQuery(null);
     setHistoryMenuOpen(false);
-    setFileUploadStatus({ phase: "idle" });
+    setFileUploadError(null);
     setImageSaveFailed(false);
     if (draftKey) clearDraft(draftKey);
     if (draftKeyRef.current && draftKeyRef.current !== draftKey) clearDraft(draftKeyRef.current);
     clearImages();
+    attachedFilesRef.current = [];
+    setAttachedFiles(attachedFilesRef.current);
     if (textareaRef.current) {
       textareaRef.current.style.height = "auto";
     }
@@ -1094,8 +1153,9 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
     setDraft(draftKey, {
       value,
       images: attachedImages.map(toChatDraftImage),
+      filePaths: attachedFiles,
     });
-  }, [attachedImages, draftKey, value]);
+  }, [attachedFiles, attachedImages, draftKey, value]);
 
   useEffect(() => {
     const previousDraftKey = draftKeyRef.current;
@@ -1105,6 +1165,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
       setDraft(previousDraftKey, {
         value: valueRef.current,
         images: attachedImagesRef.current.map(toChatDraftImage),
+        filePaths: attachedFilesRef.current,
       });
     }
 
@@ -1114,10 +1175,12 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
     const nextImages = draftImagesToAttachedImages(draft?.images);
     valueRef.current = nextValue;
     attachedImagesRef.current = nextImages;
+    attachedFilesRef.current = draft?.filePaths ?? [];
+    setAttachedFiles(attachedFilesRef.current);
     setValue(nextValue);
     setAtQuery(null);
     setHistoryMenuOpen(false);
-    setFileUploadStatus({ phase: "idle" });
+    setFileUploadError(null);
     setImageSaveFailed(false);
     setAttachedImages((prev) => {
       prev.forEach(revokeImagePreview);
@@ -1157,7 +1220,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
   }, []);
 
   const runBuiltinCommand = useCallback(async (msg: string): Promise<boolean> => {
-    if (attachedImages.length || !msg.startsWith("/") || !onBuiltinCommand) return false;
+    if (hasAttachments || !msg.startsWith("/") || !onBuiltinCommand) return false;
     if (builtinCommandPendingRef.current) return true;
     builtinCommandPendingRef.current = true;
     setBuiltinCommandPending(true);
@@ -1170,21 +1233,21 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
       builtinCommandPendingRef.current = false;
       setBuiltinCommandPending(false);
     }
-  }, [attachedImages.length, clearInput, onBuiltinCommand]);
+  }, [clearInput, hasAttachments, onBuiltinCommand]);
 
   const handleSend = useCallback(async () => {
-    if (submissionDisabled || builtinCommandPendingRef.current || pendingImageCountRef.current > 0 || fileUploadStatus.phase === "uploading" || tooManyImages) return;
+    if (submissionDisabled || builtinCommandPendingRef.current || pendingImageCountRef.current > 0 || pendingFileUploadsRef.current > 0 || tooManyImages) return;
     const msg = value.trim();
-    if (!msg && !attachedImages.length) return;
+    if (!msg && !hasAttachments) return;
     onAudioUnlock?.();
     const builtinAllowed = !isStreaming || canRunBuiltinSlashCommandWhileStreaming(msg);
     if (builtinAllowed && await runBuiltinCommand(msg)) return;
     if (isStreaming) return;
     clearInput();
-    onSend(msg, attachedImages.length ? attachedImages : undefined);
-  }, [value, attachedImages, isStreaming, submissionDisabled, runBuiltinCommand, onSend, clearInput, onAudioUnlock, fileUploadStatus.phase, tooManyImages]);
+    onSend(msg, attachedImages.length ? attachedImages : undefined, attachedFiles);
+  }, [value, attachedImages, attachedFiles, hasAttachments, isStreaming, submissionDisabled, runBuiltinCommand, onSend, clearInput, onAudioUnlock, tooManyImages]);
 
-  const slashQuery = !compact && value.startsWith("/") && !/\s/.test(value.slice(1))
+  const slashQuery = !compact && !hasAttachments && !atQuery?.folder && value.startsWith("/") && !/\s/.test(value.slice(1))
     ? value.slice(1).toLowerCase()
     : null;
 
@@ -1216,7 +1279,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
     : t(slashQuery ? "chat.matches" : "chat.commands", { count: filteredSlashCommands.length });
   const hasInputText = Boolean(value.trim());
   const canSubmitMessage = !submissionDisabled && !builtinCommandPending && !attachmentsUploading
-    && !tooManyImages && (hasInputText || attachedImages.length > 0);
+    && !tooManyImages && (hasInputText || hasAttachments);
   // Warn when images are attached but the selected model is known not to accept
   // image input (#584), including a resolved default. Unknown models stay silent.
   const showImageUnsupportedWarning = (
@@ -1235,7 +1298,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
   // text; any text already typed becomes that command's argument.
   const updateAtQuery = useCallback((text: string, cursor: number | null) => {
     const pos = cursor ?? text.length;
-    setAtQuery(extractAtQuery(text.slice(0, pos)));
+    setAtQuery((previous) => nextAtQuery(previous, text, pos));
   }, []);
 
   const fileIndexUrl = projectId !== undefined
@@ -1419,9 +1482,15 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
     const newPos = before.length + insert.cursorOffset;
     setValue(newValue);
     // setValue alone does not fire onChange — re-derive the token here. Files
-    // end with a space (token closes, menu hides); directories end with "/"
-    // before the caret (token stays open for drill-down into the directory).
-    setAtQuery(extractAtQuery(newValue.slice(0, newPos)));
+    // end with a space (token closes, menu hides); directories stay open via
+    // `folder` tracking so drill-down works without a leading `@`.
+    const folderContinuation = entry.isDir
+      ? {
+          ...atQuery,
+          folder: { before, inserted: insert.text.slice(0, insert.cursorOffset) },
+        }
+      : null;
+    setAtQuery(nextAtQuery(folderContinuation, newValue, newPos));
     requestAnimationFrame(() => {
       const el = textareaRef.current;
       if (!el) return;
@@ -1508,17 +1577,17 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
   }, [updateAtQuery]);
 
   const sendQueued = useCallback(() => {
-    if (!onFollowUp || builtinCommandPendingRef.current || pendingImageCountRef.current > 0 || fileUploadStatus.phase === "uploading" || tooManyImages) return;
+    if (!onFollowUp || builtinCommandPendingRef.current || pendingImageCountRef.current > 0 || pendingFileUploadsRef.current > 0 || tooManyImages) return;
     const msg = value.trim();
-    if (!msg && !attachedImages.length) return;
+    if (!msg && !hasAttachments) return;
     onAudioUnlock?.();
-    if (!attachedImages.length && onBuiltinCommand && canRunBuiltinSlashCommandWhileStreaming(msg)) {
+    if (!hasAttachments && onBuiltinCommand && canRunBuiltinSlashCommandWhileStreaming(msg)) {
       void runBuiltinCommand(msg);
       return;
     }
     clearInput();
-    onFollowUp(msg, attachedImages.length ? attachedImages : undefined);
-  }, [value, attachedImages, onBuiltinCommand, onFollowUp, clearInput, onAudioUnlock, runBuiltinCommand, fileUploadStatus.phase, tooManyImages]);
+    onFollowUp(msg, attachedImages.length ? attachedImages : undefined, attachedFiles);
+  }, [value, attachedImages, attachedFiles, hasAttachments, onBuiltinCommand, onFollowUp, clearInput, onAudioUnlock, runBuiltinCommand, tooManyImages]);
 
   const updateQueueItem = useCallback(async (id: string, action: QueueAction) => {
     if (!onQueueAction || queueActionPending) return;
@@ -1718,13 +1787,14 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
   }, []);
 
   const handlePaste = useCallback((e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const items = Array.from(e.clipboardData?.items ?? []);
-    const imageItems = items.filter((item) => item.type.startsWith("image/"));
-    if (!compact && imageItems.length) {
-      e.preventDefault();
-      const files = imageItems.map((item) => item.getAsFile()).filter((f): f is File => f !== null);
-      processImageFiles(files);
-      return;
+    if (!e.clipboardData) return;
+    if (!compact) {
+      const files = getTransferredFiles(e.clipboardData);
+      if (files.length) {
+        e.preventDefault();
+        processComposerFiles(files);
+        return;
+      }
     }
 
     const html = e.clipboardData.getData("text/html");
@@ -1757,7 +1827,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
       ta.focus();
       ta.setSelectionRange(start + markdown.length, start + markdown.length);
     });
-  }, [compact, processImageFiles, updateAtQuery]);
+  }, [compact, processComposerFiles, updateAtQuery]);
 
   useEffect(() => {
     if (slashQuery === null) {
@@ -1982,32 +2052,28 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
             {compactError}
           </div>
         )}
-        {uploadStatus.phase !== "idle" && (
+        {(attachmentsUploading || attachmentError) && (
           <div
-            role={uploadStatus.phase === "error" ? "alert" : "status"}
+            role={attachmentsUploading ? "status" : "alert"}
             aria-live="polite"
             style={{
               display: "flex",
               alignItems: "center",
               gap: 6,
               marginBottom: 6,
-              color: uploadStatus.phase === "error"
-                ? "#ef4444"
-                : uploadStatus.phase === "success"
-                  ? "#22c55e"
-                  : "var(--text-muted)",
+              color: attachmentsUploading ? "var(--text-muted)" : "var(--error, #ef4444)",
               fontSize: 11,
               lineHeight: 1.4,
               whiteSpace: "pre-wrap",
               overflowWrap: "anywhere",
             }}
           >
-            {uploadStatus.phase === "uploading" && (
+            {attachmentsUploading && (
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" style={{ animation: "spin 0.8s linear infinite", flexShrink: 0 }} aria-hidden="true">
                 <path d="M21 12a9 9 0 1 1-5.7-8.4" />
               </svg>
             )}
-            <span>{uploadStatus.message}</span>
+            <span>{attachmentsUploading ? uploadMessage : attachmentError}</span>
           </div>
         )}
         {/* Image previews */}
@@ -2039,6 +2105,30 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
               </div>
             ))}
           </div>
+        )}
+
+        {attachedFiles.length > 0 && (
+          <ul aria-label={t("chat.attachedFiles")} className="mb-2 flex max-h-32 flex-wrap gap-1.5 overflow-y-auto">
+            {attachedFiles.map((filePath) => {
+              const name = getFileName(filePath);
+              return (
+                <li key={filePath} className="flex max-w-full items-center gap-1.5 rounded-lg border border-border bg-bg-panel py-1.5 pr-1.5 pl-2 text-xs text-text">
+                  {getFileIcon(name)}
+                  <span className="truncate" title={name}>{name}</span>
+                  <button
+                    type="button"
+                    onClick={() => removeFile(filePath)}
+                    aria-label={t("chat.removeAttachment", { name })}
+                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-text-muted hover:bg-bg-hover hover:text-text"
+                  >
+                    <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true">
+                      <path d="m2 2 6 6m0-6L2 8" />
+                    </svg>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
         )}
 
         {/* Main input */}
@@ -2647,18 +2737,18 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
                 width: 32, height: 32, padding: 0,
                 background: "none", border: "none",
                 borderRadius: 9,
-                color: attachedImages.length || fileUploadStatus.phase === "success" ? "var(--accent)" : "var(--text-muted)",
+                color: hasAttachments ? "var(--accent)" : "var(--text-muted)",
                 cursor: attachmentsUploading ? "wait" : "pointer",
                 opacity: attachmentsUploading ? 0.7 : 1,
                 transition: "background 0.12s, color 0.12s",
               }}
               onMouseEnter={(e) => {
                 e.currentTarget.style.background = "var(--bg-hover)";
-                e.currentTarget.style.color = attachedImages.length || fileUploadStatus.phase === "success" ? "var(--accent)" : "var(--text)";
+                e.currentTarget.style.color = hasAttachments ? "var(--accent)" : "var(--text)";
               }}
               onMouseLeave={(e) => {
                 e.currentTarget.style.background = "none";
-                e.currentTarget.style.color = attachedImages.length || fileUploadStatus.phase === "success" ? "var(--accent)" : "var(--text-muted)";
+                e.currentTarget.style.color = hasAttachments ? "var(--accent)" : "var(--text-muted)";
               }}
             >
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">

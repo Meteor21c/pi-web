@@ -4,6 +4,7 @@ import path from "path";
 import { promisify } from "util";
 import { TEXT_PREVIEW_MAX_BYTES } from "./file-types";
 import { isExistingPathWithinRoots, isPathWithinRoots } from "./path-security";
+import { sanitizeProjectCommandEnvironment } from "./project-command-env";
 import type {
   GitFileDiffResponse,
   GitFileStatus,
@@ -23,7 +24,7 @@ async function git(cwd: string, args: string[], maxBuffer = GIT_STATUS_MAX_BUFFE
   const { stdout } = await execFileAsync("git", ["-C", cwd, ...args], {
     timeout: GIT_TIMEOUT_MS,
     maxBuffer,
-    env: { ...process.env, LC_ALL: "C" },
+    env: { ...sanitizeProjectCommandEnvironment(process.env), LC_ALL: "C" },
   });
   return stdout;
 }

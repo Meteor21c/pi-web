@@ -12,7 +12,7 @@ const { randomUUID } = require("node:crypto");
 function prepareRuntime(packageRoot = path.join(__dirname, "..")) {
   const sdkRoot = path.join(packageRoot, "node_modules", "@earendil-works", "pi-coding-agent");
   const app = JSON.parse(fs.readFileSync(path.join(packageRoot, "package.json"), "utf8"));
-  for (const name of ["undici", "brace-expansion"]) {
+  for (const name of ["undici", "brace-expansion", "semver"]) {
     const source = path.join(packageRoot, "node_modules", name);
     const expected = app.dependencies[name];
     const installed = JSON.parse(fs.readFileSync(path.join(source, "package.json"), "utf8"));

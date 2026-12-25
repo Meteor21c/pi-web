@@ -18,7 +18,9 @@ export function parseUploadConflictStrategy(value: string | null): UploadConflic
     : null;
 }
 
-export function validateUploadFileNames(fileNames: string[]): string | null {
+const GIT_SEGMENT = /^(?:\.git|git~1)\.*$/i;
+
+export function validateUploadFileNames(fileNames: string[], strategy?: UploadConflictStrategy): string | null {
   if (fileNames.length === 0) return "No files selected";
 
   const seen = new Set<string>();
@@ -26,10 +28,13 @@ export function validateUploadFileNames(fileNames: string[]): string | null {
     if (!fileName || fileName === "." || fileName === ".." || fileName.includes("\0")) {
       return `Invalid file name: ${fileName || "(empty)"}`;
     }
-    if (fileName.includes("/") || fileName.includes("\\") || path.basename(fileName) !== fileName) {
+    if (fileName.includes("/") || fileName.includes("\\") || fileName.includes(":") || path.basename(fileName) !== fileName) {
       return `File names must not contain a path: ${fileName}`;
     }
-    if (seen.has(fileName)) return `Duplicate file name in upload: ${fileName}`;
+    if (GIT_SEGMENT.test(fileName.trim())) {
+      return `Invalid file name: ${fileName}`;
+    }
+    if (strategy !== "rename" && seen.has(fileName)) return `Duplicate file name in upload: ${fileName}`;
     seen.add(fileName);
   }
 

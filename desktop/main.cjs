@@ -10,15 +10,31 @@ const { delimiter, dirname, join, resolve } = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
 const { createSessionStorage } = require("./session-storage.cjs");
 const { createDesktopUpdater } = require("./update-manager.cjs");
+const { desktopManifestUrl, isNewerStableVersion, parseDesktopInstaller } = require("./update-manifest.cjs");
 const { prepareDesktopInstall, readDesktopUpdateResult, signalDesktopUpdateReady } = require("./update-apply.cjs");
+const { mergeLoginShellEnv, resolveMacLoginShellEnv } = require("./shell-env.cjs");
+const {
+  DEFAULT_PORT,
+  findAvailablePort,
+  isPortAvailable,
+  readDesktopSettings,
+  writeDesktopSettings,
+} = require("./desktop-settings.cjs");
 
 const title = "MeteorAgent Beta";
 const appId = "fun.meteor21c.magent.desktop.beta";
 const onWindows = process.platform === "win32";
 const onMac = process.platform === "darwin";
 const host = "127.0.0.1";
-const port = 30341;
-const origin = `http://${host}:${port}`;
+let desktopSettings = readDesktopSettings(app.getPath("userData"));
+let port = desktopSettings.port;
+let origin = `http://${host}:${port}`;
+let cachedLoginShellEnv = null;
+
+function setActivePort(nextPort) {
+  port = nextPort;
+  origin = `http://${host}:${port}`;
+}
 const webSessionCookie = "pi_web_session";
 const nodeRoot = join(process.resourcesPath, "runtime", "node");
 const nodeDirectory = onWindows ? nodeRoot : join(nodeRoot, "bin");
@@ -246,19 +262,12 @@ async function authenticateBackend(password) {
 }
 
 function serverEnvironment(password, storage) {
-  const env = { ...process.env };
-  const pathKey = onWindows ? "Path" : "PATH";
-  const inheritedPath = onWindows
-    ? Object.entries(env).find(([key]) => key.toLowerCase() === "path")?.[1]
-    : env.PATH;
-  if (onWindows) {
-    // CreateProcess consumes one case-insensitive PATH variable.
-    for (const key of Object.keys(env)) {
-      if (key !== pathKey && key.toLowerCase() === "path") delete env[key];
-    }
-  }
-  const systemToolDirectories = onMac ? ["/opt/homebrew/bin", "/usr/local/bin"] : [];
-  env[pathKey] = [nodeDirectory, ...systemToolDirectories, inheritedPath].filter(Boolean).join(delimiter);
+  const env = mergeLoginShellEnv(process.env, cachedLoginShellEnv, {
+    onWindows,
+    onMac,
+    nodeDirectory,
+    delimiter,
+  });
   return {
     ...env,
     NODE_ENV: "production",
@@ -335,7 +344,164 @@ function requireMainWindow(event) {
   return window;
 }
 
+function applyLoginItemSetting(enabled) {
+  if (typeof app.setLoginItemSettings !== "function") return;
+  try {
+    app.setLoginItemSettings({
+      openAtLogin: enabled,
+      openAsHidden: enabled,
+      args: enabled ? ["--hidden"] : [],
+    });
+  } catch (error) {
+    log?.write(`Login item setting failed: ${error instanceof Error ? error.message : String(error)}\n`);
+  }
+}
+
+function launchedHiddenAtLogin() {
+  if (process.argv.includes("--hidden")) return true;
+  if (onMac && typeof app.getLoginItemSettings === "function") {
+    try {
+      return app.getLoginItemSettings().wasOpenedAsHidden === true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+async function checkForUpdatesFromMenu() {
+  const currentVersion = app.getVersion();
+  try {
+    const response = await fetch(desktopManifestUrl, {
+      cache: "no-store",
+      redirect: "error",
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const manifest = await response.json();
+    const installer = parseDesktopInstaller(manifest, desktopPlatform);
+    if (!installer || !isNewerStableVersion(installer.version, currentVersion)) {
+      await dialog.showMessageBox(mainWindow, {
+        type: "info",
+        message: "已是最新版本",
+        detail: `当前运行 ${title} v${currentVersion}。`,
+      });
+      return;
+    }
+    const status = desktopUpdater.getProgress();
+    const buttons = status.supported ? ["立即更新并重启", "稍后"] : ["好"];
+    const { response: choice } = await dialog.showMessageBox(mainWindow, {
+      type: "info",
+      message: `发现新版本 v${installer.version}`,
+      detail: status.supported
+        ? `当前版本 v${currentVersion}，点击“立即更新并重启”将自动下载校验并升级。`
+        : `当前版本 v${currentVersion}，请前往官网下载最新安装包覆盖安装。`,
+      buttons,
+      defaultId: 0,
+      cancelId: buttons.length - 1,
+    });
+    if (status.supported && choice === 0) {
+      desktopUpdater.start(installer.version);
+    }
+  } catch (error) {
+    await dialog.showMessageBox(mainWindow, {
+      type: "warning",
+      message: "检查更新失败",
+      detail: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+async function configurePortFromMenu() {
+  const running = await runningUpdateSessions().catch(() => []);
+  if (running.length > 0) {
+    await dialog.showMessageBox(mainWindow, {
+      type: "warning",
+      message: "当前有任务正在运行",
+      detail: "请先等待运行中的会话结束，再切换本地服务端口。",
+    });
+    return;
+  }
+  const nextAvailable = await findAvailablePort(host, port === DEFAULT_PORT ? DEFAULT_PORT + 1 : DEFAULT_PORT);
+  const buttons = nextAvailable === DEFAULT_PORT
+    ? [`恢复默认端口 (${DEFAULT_PORT}) 并重启`, "取消"]
+    : [`切换到空闲端口 (${nextAvailable}) 并重启`, ...(port !== DEFAULT_PORT ? [`恢复默认端口 (${DEFAULT_PORT})`] : []), "取消"];
+  const { response: choice } = await dialog.showMessageBox(mainWindow, {
+    type: "question",
+    message: `本地服务端口：${port}`,
+    detail: `当前本地服务监听 http://${host}:${port}。切换端口将重启应用，本地会话与项目数据不会丢失。`,
+    buttons,
+    cancelId: buttons.length - 1,
+  });
+  let targetPort = null;
+  if (choice === 0) targetPort = nextAvailable;
+  else if (port !== DEFAULT_PORT && nextAvailable !== DEFAULT_PORT && choice === 1) targetPort = DEFAULT_PORT;
+  if (!targetPort || targetPort === port) return;
+  desktopSettings = writeDesktopSettings(app.getPath("userData"), { port: targetPort });
+  app.relaunch();
+  app.quit();
+}
+
+function buildApplicationMenu() {
+  const about = onMac ? { role: "about" } : {
+    label: `关于 ${title}`,
+    click: () => { void dialog.showMessageBox({ message: title, detail: app.getVersion(), icon: nativeImage.createFromPath(desktopIcon) }); },
+  };
+  Menu.setApplicationMenu(Menu.buildFromTemplate([
+    {
+      label: title,
+      submenu: [
+        about,
+        { label: "检查更新…", click: () => { void checkForUpdatesFromMenu(); } },
+        { type: "separator" },
+        { label: `本地端口：${port}…`, click: () => { void configurePortFromMenu(); } },
+        {
+          label: "登录时启动",
+          type: "checkbox",
+          checked: desktopSettings.startAtLogin === true,
+          click: (item) => {
+            desktopSettings = writeDesktopSettings(app.getPath("userData"), { startAtLogin: item.checked });
+            applyLoginItemSetting(desktopSettings.startAtLogin);
+          },
+        },
+        { label: onMac ? "在访达中显示日志" : "在文件资源管理器中显示日志", click: () => shell.showItemInFolder(logPath) },
+        { type: "separator" },
+        { role: "quit" },
+      ],
+    },
+    { role: "editMenu" },
+    { role: "viewMenu" },
+    { role: "windowMenu" },
+  ]));
+}
+
+async function resolveStartupPort() {
+  if (await isPortAvailable(host, port)) return;
+  const fallback = await findAvailablePort(host, port + 1);
+  const { response } = await dialog.showMessageBox({
+    type: "warning",
+    message: `端口 ${port} 已被占用`,
+    detail: `MeteorAgent 本地服务无法监听端口 ${port}。是否改用空闲端口 ${fallback} 并记住该设置？`,
+    buttons: [`改用端口 ${fallback}`, "退出"],
+    defaultId: 0,
+    cancelId: 1,
+  });
+  if (response !== 0) {
+    app.quit();
+    throw new Error(`端口 ${port} 已被占用。`);
+  }
+  desktopSettings = writeDesktopSettings(app.getPath("userData"), { port: fallback });
+  setActivePort(fallback);
+}
+
 async function start() {
+  if (onMac) {
+    cachedLoginShellEnv = resolveMacLoginShellEnv();
+  }
+  desktopSettings = readDesktopSettings(app.getPath("userData"));
+  setActivePort(desktopSettings.port);
+  await resolveStartupPort();
   ipcMain.handle("magent:desktop-update-status", async (event) => {
     requireMainWindow(event);
     const runningSessionIds = await runningUpdateSessions().catch(() => []);
@@ -397,27 +563,12 @@ async function start() {
     allow(isLocal(details.requestingUrl) && permissions.has(permission))
   ));
   if (onMac) app.setAboutPanelOptions({ applicationName: title, applicationVersion: app.getVersion() });
-  const about = onMac ? { role: "about" } : {
-    label: `关于 ${title}`,
-    click: () => { void dialog.showMessageBox({ message: title, detail: app.getVersion(), icon: nativeImage.createFromPath(desktopIcon) }); },
-  };
-  Menu.setApplicationMenu(Menu.buildFromTemplate([
-    {
-      label: title,
-      submenu: [
-        about,
-        { label: onMac ? "在访达中显示日志" : "在文件资源管理器中显示日志", click: () => shell.showItemInFolder(logPath) },
-        { type: "separator" },
-        { role: "quit" },
-      ],
-    },
-    { role: "editMenu" },
-    { role: "viewMenu" },
-    { role: "windowMenu" },
-  ]));
+  buildApplicationMenu();
   desktopUpdater.restoreResult(await readDesktopUpdateResult(app.getPath("userData")).catch(() => null));
   await startBackend(await sessionStorage.prepare());
-  await showWindow();
+  if (!launchedHiddenAtLogin()) {
+    await showWindow();
+  }
   await signalDesktopUpdateReady({ userData: app.getPath("userData"), version: app.getVersion() });
 }
 

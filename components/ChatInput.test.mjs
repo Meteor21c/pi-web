@@ -294,6 +294,9 @@ test("renders the compact composer with the standard Send button and no session 
 });
 
 test("the full composer accepts general files without overwriting project files", () => {
+  const draftKey = "test:file-attachment-chip";
+  const filePath = "/tmp/project/notes with spaces.pdf";
+  setDraft(draftKey, { value: "Review this document", images: [], filePaths: [filePath] });
   const html = renderToStaticMarkup(
     React.createElement(
       I18nProvider,
@@ -303,16 +306,20 @@ test("the full composer accepts general files without overwriting project files"
         onAbort() {},
         isStreaming: false,
         cwd: "/tmp/project",
+        draftKey,
       }),
     ),
   );
+  clearDraft(draftKey);
   const source = readFileSync(new URL("./ChatInput.tsx", import.meta.url), "utf8");
 
   assert.match(html, /type="file"/);
+  assert.match(html, /multiple/);
   assert.doesNotMatch(html, /accept="image\/\*"/);
   assert.match(html, /title="Add files or images"/);
   assert.match(source, /conflict=rename/);
-  assert.match(source, /buildFileAtMentionsText\(fileNames\)/);
+  assert.match(html, /<ul aria-label="Attached files"[^>]*>[\s\S]+?notes with spaces\.pdf[\s\S]+?<\/ul>[\s\S]+?<textarea[^>]*>Review this document<\/textarea>/);
+  assert.doesNotMatch(html, /\/tmp\/project\/notes/);
 });
 
 test("shows and locks the optimistic model while a switch is pending", () => {
@@ -550,7 +557,7 @@ test("locks built-in command submission until it settles", async () => {
   const callback = new Script(ts.transpileModule(findCallback(source).getText(source), {
     compilerOptions: { target: ts.ScriptTarget.ES2020 },
   }).outputText).runInNewContext({
-    attachedImages: [],
+    hasAttachments: false,
     attachedImagesRef: { current: [] },
     builtinCommandPendingRef: { current: false },
     canClearBuiltinCommandInput,

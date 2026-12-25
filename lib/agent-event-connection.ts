@@ -40,6 +40,12 @@ export interface AgentEventConnectionOptions {
   readinessTimeoutMs: number;
   reconnectDelayMs: number;
   onUnexpectedError?(error: unknown): void;
+  /**
+   * Fires after a previously-connected stream drops and its replacement
+   * receives `connected`, so the client can reconcile events missed during
+   * the outage. Never fires after an explicit `close()`.
+   */
+  onResumed?(sessionId: string): void;
 }
 
 const EVENT_SOURCE_OPEN = 1;
@@ -49,12 +55,14 @@ export class AgentEventConnection {
   private current: Connection | null = null;
   private retry: { sessionId: string; timer: ReturnType<typeof setTimeout> } | null = null;
   private retryGeneration = 0;
+  private lostSessionId: string | null = null;
 
   constructor(private readonly options: AgentEventConnectionOptions) {}
 
   close(): void {
     this.stopRetrying();
     if (this.current) this.discard(this.current, new AgentEventConnectionError("closed"));
+    this.lostSessionId = null;
   }
 
   maintain(sessionId: string): void {
@@ -97,6 +105,7 @@ export class AgentEventConnection {
 
   private open(sessionId: string): Connection {
     if (this.current) this.discard(this.current, new AgentEventConnectionError("closed"));
+    if (this.lostSessionId !== sessionId) this.lostSessionId = null;
 
     let source: AgentEventSourceLike;
     try {
@@ -156,6 +165,10 @@ export class AgentEventConnection {
         return;
       }
       this.options.onEvent(event);
+      if (event.type === "connected" && this.lostSessionId === sessionId && this.current === connection) {
+        this.lostSessionId = null;
+        this.options.onResumed?.(sessionId);
+      }
     };
     source.onerror = () => {
       this.fail(connection, new AgentEventConnectionError("closed"));
@@ -172,6 +185,9 @@ export class AgentEventConnection {
   }
 
   private discard(connection: Connection, error: AgentEventConnectionError): void {
+    if (connection.attempt.ready && this.current === connection) {
+      this.lostSessionId = connection.sessionId;
+    }
     connection.attempt.fail(error);
     connection.source.close();
     if (this.current === connection) this.current = null;

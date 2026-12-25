@@ -11,12 +11,23 @@ import {
   type SubagentRunInfo,
 } from "./subagents";
 import { MAX_SUBAGENT_INPUT_FILES } from "./subagent-input";
-import { waitForSubagent } from "./subagent-task";
+import { waitForSubagent, waitWithTimeout } from "./subagent-task";
 
 export const HOST_SUBAGENT_EXTENSION_NAME = "pi-web-subagents";
 const HOST_SUBAGENT_EXTENSION_PATH = `<inline:${HOST_SUBAGENT_EXTENSION_NAME}>`;
 const SUBAGENT_TOOL_NAMES = new Set<string>(SUBAGENT_CONTROL_TOOL_NAMES);
 const LEGACY_SUBAGENT_PACKAGE_NAME = "pi-subagents";
+export const DEFAULT_SUBAGENT_WAIT_TIMEOUT_SECONDS = 1800;
+const MIN_WAIT_TIMEOUT_SECONDS = 1;
+const MAX_WAIT_TIMEOUT_SECONDS = 86_400;
+
+export function resolveWaitTimeoutSeconds(value: unknown): number {
+  if (value === undefined || value === null) return DEFAULT_SUBAGENT_WAIT_TIMEOUT_SECONDS;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < MIN_WAIT_TIMEOUT_SECONDS || value > MAX_WAIT_TIMEOUT_SECONDS) {
+    throw new Error(`wait_timeout must be a number between ${MIN_WAIT_TIMEOUT_SECONDS} and ${MAX_WAIT_TIMEOUT_SECONDS} seconds`);
+  }
+  return value;
+}
 
 export interface SubagentToolDetails {
   kind: "pi-web-subagent";
@@ -71,8 +82,14 @@ export interface SubagentExecution {
 export interface SubagentExtensionRuntime {
   start(request: StartSubagentRequest): Promise<SubagentExecution>;
   resume(request: ResumeSubagentRequest): Promise<SubagentExecution>;
-  get(sessionId: string, parentSessionId?: string, wait?: { signal?: AbortSignal }): Promise<SubagentRunInfo | null>;
+  get(
+    sessionId: string,
+    parentSessionId?: string,
+    wait?: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<SubagentRunInfo | null>;
   steer(sessionId: string, message: string, parentSessionId?: string): Promise<void>;
+  stop?(sessionId: string, parentSessionId?: string): Promise<SubagentRunInfo>;
+  markConsumed?(run: SubagentRunInfo): void;
   notifyParent(run: SubagentRunInfo): Promise<void>;
 }
 
@@ -85,6 +102,8 @@ function agentTypeDescription(profiles: readonly SubagentProfile[]): string {
   return available.map((profile) => {
     const details = [`Tools: ${profile.tools.length > 0 ? profile.tools.join(", ") : "none"}`];
     if (profile.model) details.push(`Model: ${profile.model}`);
+    if (profile.thinking) details.push(`Thinking: ${profile.thinking}`);
+    if (profile.mcp) details.push("MCP: on");
     return `- ${profile.name}: ${profile.description} (${details.join("; ")})`;
   }).join("\n");
 }
@@ -156,7 +175,8 @@ export function createSubagentExtension(
           })),
           description: Type.String({ description: "Short task name shown in the UI, in the same language as the user’s request." }),
           run_in_background: Type.Optional(Type.Boolean({ description: "Return a session ID without waiting for completion. Set false to wait inside this tool call." })),
-          model: Type.Optional(Type.String({ description: "Optional provider/modelId override." })),
+          wait_timeout: Type.Optional(Type.Number({ description: "Maximum seconds to wait for a foreground subagent before returning its session ID while it finishes in the background (default 1800)." })),
+          model: Type.Optional(Type.String({ description: "Optional provider/modelId[:thinkingLevel] override." })),
           thinking: Type.Optional(Type.String({ description: "Optional thinking level override." })),
           max_turns: Type.Optional(Type.Number({ description: "Optional positive agent turn limit." })),
           inherit_context: Type.Optional(Type.Boolean({ description: "Include the parent session's active conversation context." })),
@@ -164,6 +184,9 @@ export function createSubagentExtension(
         }),
         async execute(toolCallId, params, signal, onUpdate, ctx) {
           try {
+            const waitTimeoutSeconds = params.wait_timeout !== undefined
+              ? resolveWaitTimeoutSeconds(params.wait_timeout)
+              : DEFAULT_SUBAGENT_WAIT_TIMEOUT_SECONDS;
             const resume = params.resume?.trim();
             const common = {
               parentContext: ctx,
@@ -191,7 +214,7 @@ export function createSubagentExtension(
                 });
 
             const execution = await waitForSubagent(launch, signal);
-            if (execution.run.runInBackground && isActiveSubagentStatus(execution.run.status)) {
+            const scheduleBackgroundNotify = () => {
               if (!execution.ownedByTask) {
                 void execution.completion
                   .then((run) => runtime.notifyParent(run))
@@ -202,13 +225,29 @@ export function createSubagentExtension(
                     );
                   });
               }
+            };
+            if (execution.run.runInBackground && isActiveSubagentStatus(execution.run.status)) {
+              scheduleBackgroundNotify();
               return {
                 content: [{ type: "text", text: `Subagent started in background (${execution.run.status}). Session ID: ${execution.run.sessionId}. Start the part you can complete independently. Wait for this result when you reach the step that needs it.` }],
                 details: subagentToolDetails(execution.run),
               };
             }
 
-            const run = await waitForSubagent(execution.completion, signal);
+            const awaited = await waitWithTimeout(execution.completion, {
+              signal,
+              timeoutMs: waitTimeoutSeconds * 1000,
+            });
+            if (awaited.timedOut) {
+              scheduleBackgroundNotify();
+              const latest = await runtime.get(execution.run.sessionId, ctx?.sessionManager.getSessionId()) ?? execution.run;
+              return {
+                content: [{ type: "text", text: `Subagent ${latest.sessionId} is still ${latest.status} after waiting ${waitTimeoutSeconds}s. It continues running in the background; check later with get_subagent_result or stop it with stop_subagent.` }],
+                details: subagentToolDetails(latest),
+              };
+            }
+            const run = awaited.value;
+            runtime.markConsumed?.(run);
             return {
               content: [{ type: "text", text: subagentFinalText(run) }],
               details: subagentToolDetails(run),
@@ -232,16 +271,36 @@ export function createSubagentExtension(
         parameters: Type.Object({
           agent_id: Type.String({ description: "Subagent session ID." }),
           wait: Type.Optional(Type.Boolean({ description: "Wait until the subagent finishes." })),
+          wait_timeout: Type.Optional(Type.Number({ description: "Maximum seconds to wait when wait is true (default 1800)." })),
         }),
         async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-          const parentId = ctx?.sessionManager.getSessionId();
-          const run = await runtime.get(params.agent_id, parentId, params.wait ? { signal } : undefined);
-          if (!run) return { content: [{ type: "text", text: `Subagent not found: ${params.agent_id}` }], details: undefined, isError: true };
-          return {
-            content: [{ type: "text", text: subagentFinalText(run) }],
-            details: subagentToolDetails(run),
-            ...(run.status === "failed" ? { isError: true } : {}),
-          };
+          try {
+            const parentId = ctx?.sessionManager.getSessionId();
+            const waitTimeoutSeconds = params.wait
+              ? resolveWaitTimeoutSeconds(params.wait_timeout)
+              : undefined;
+            const run = await runtime.get(
+              params.agent_id,
+              parentId,
+              params.wait ? { signal, timeoutMs: waitTimeoutSeconds! * 1000 } : undefined,
+            );
+            if (!run) return { content: [{ type: "text", text: `Subagent not found: ${params.agent_id}` }], details: undefined, isError: true };
+            if (params.wait && isActiveSubagentStatus(run.status)) {
+              return {
+                content: [{ type: "text", text: `Subagent ${run.sessionId} is still ${run.status} after waiting ${waitTimeoutSeconds}s. It continues running in the background.` }],
+                details: subagentToolDetails(run),
+              };
+            }
+            if (!isActiveSubagentStatus(run.status)) runtime.markConsumed?.(run);
+            return {
+              content: [{ type: "text", text: subagentFinalText(run) }],
+              details: subagentToolDetails(run),
+              ...(run.status === "failed" ? { isError: true } : {}),
+            };
+          } catch (error) {
+            if (signal?.aborted) throw error;
+            return { content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }], details: undefined, isError: true };
+          }
         },
       }));
 
@@ -257,6 +316,27 @@ export function createSubagentExtension(
           try {
             await runtime.steer(params.agent_id, params.message, ctx?.sessionManager.getSessionId());
             return { content: [{ type: "text", text: `Steering message sent to ${params.agent_id}.` }], details: undefined };
+          } catch (error) {
+            return { content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }], details: undefined, isError: true };
+          }
+        },
+      }));
+
+      pi.registerTool(defineTool({
+        name: "stop_subagent",
+        label: "Stop agent",
+        description: "Stop a queued or running subagent that this session started.",
+        parameters: Type.Object({
+          agent_id: Type.String({ description: "Subagent session ID to stop." }),
+        }),
+        async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+          try {
+            if (!runtime.stop) throw new Error("Stopping subagents is unavailable in this runtime");
+            const stopped = await runtime.stop(params.agent_id, ctx?.sessionManager.getSessionId());
+            return {
+              content: [{ type: "text", text: `Stopped subagent ${stopped.sessionId} (${stopped.status}).` }],
+              details: subagentToolDetails(stopped),
+            };
           } catch (error) {
             return { content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }], details: undefined, isError: true };
           }

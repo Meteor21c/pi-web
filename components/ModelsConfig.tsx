@@ -122,6 +122,8 @@ interface ProviderEntry {
   compat?: Record<string, unknown>;
   models?: ModelEntry[];
   modelOverrides?: Record<string, unknown>;
+  imageModelOverrides?: Record<string, unknown>;
+  classifierModelOverrides?: Record<string, unknown>;
 }
 
 interface ModelsJson {

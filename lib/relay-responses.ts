@@ -1,8 +1,9 @@
 import type { InlineExtension, ModelRuntime } from "@earendil-works/pi-coding-agent";
-import type { Api, FetchFunction, Model } from "@earendil-works/pi-ai";
-import { isRelayProviderId, relayModelNeedsResponseRepair } from "./relay-config";
+import type { Api, ClientIdentity, FetchFunction, Model } from "@earendil-works/pi-ai";
+import { isRelayModelEndpoint, isRelayProviderId, relayModelNeedsResponseRepair } from "./relay-config";
+import { METEORAGENT_USER_AGENT } from "./meteoragent-brand";
 import { withProviderDefaultThinking } from "./model-auto-reasoning";
-import { canonicalAnthropicThinkingCompat, canonicalModelOutputTokenLimit } from "./model-capability-catalog";
+import { canonicalAnthropicModel, canonicalModelOutputTokenLimit } from "./model-capability-catalog";
 import { readConfiguredModel } from "./models-config-store";
 import { applyRelayOutputPolicy, readRelayOutputPreferences } from "./relay-output-policy";
 
@@ -331,20 +332,38 @@ function needsRepair(model: Model<Api>): boolean {
     && relayModelNeedsResponseRepair(model.id);
 }
 
-function withRelayRepairFetch<T extends { fetch?: FetchFunction }>(options: T | undefined): T {
+/** Correct legacy request metadata without modifying the stored model or the user's effort. */
+function withRelayAnthropicThinking<M extends Model<Api>>(model: M): M {
+  if (model.api !== "anthropic-messages") return model;
+  const native = canonicalAnthropicModel(model.id);
+  if (!native?.compat?.forceAdaptiveThinking) return model;
+  const compat = (model as Model<"anthropic-messages">).compat;
+  // Fable and other always-on models reject both legacy budgets and an
+  // explicit "disabled". In Pi, off:null makes a no-effort request omit thinking.
+  const alwaysOn = native.thinkingLevelMap?.off === null;
+  if (!alwaysOn && compat?.forceAdaptiveThinking !== undefined) return model;
+  if (compat?.forceAdaptiveThinking && model.thinkingLevelMap?.off === null) return model;
   return {
-    ...(options ?? {}),
-    fetch: createRelayResponsesFetch(options?.fetch),
-  } as T;
+    ...model,
+    compat: { ...compat, forceAdaptiveThinking: true },
+    ...(alwaysOn ? { thinkingLevelMap: { ...model.thinkingLevelMap, off: null } } : {}),
+  };
 }
 
-/** Upgrade the request model for relay groups saved before this flag was synced. */
-function withRelayAnthropicThinking<M extends Model<Api>>(model: M): M {
-  if (model.api !== "anthropic-messages" || !isRelayProviderId(model.provider)) return model;
-  const compat = (model as Model<"anthropic-messages">).compat;
-  if (compat?.forceAdaptiveThinking !== undefined) return model;
-  const defaults = canonicalAnthropicThinkingCompat(model.id);
-  return defaults ? { ...model, compat: { ...compat, ...defaults } } : model;
+/** Shared by chat, summaries, child sessions and the standalone connection test. */
+export function prepareRelayModelRequest<M extends Model<Api>, T extends { fetch?: FetchFunction; identity?: ClientIdentity }>(
+  model: M, options: T | undefined,
+): { model: M; options: T | undefined } {
+  if (!isRelayModelEndpoint(model.provider, model.baseUrl)) return { model, options };
+  return {
+    model: withRelayAnthropicThinking(model),
+    options: {
+      ...options,
+      // Use the SDK's default header layer. Explicit user headers still win.
+      identity: { ...options?.identity, userAgent: { custom: METEORAGENT_USER_AGENT } },
+      ...(needsRepair(model) ? { fetch: createRelayResponsesFetch(options?.fetch) } : {}),
+    } as T,
+  };
 }
 
 function relayOutputPreferencesForModel(model: Model<Api>) {
@@ -372,12 +391,14 @@ export function installRelayResponseRepair(modelRuntime: ModelRuntime): void {
   modelRuntime.streamSimple = ((model, context, options) => {
     const isSummary = options?.signal !== undefined && summarySignals.has(options.signal);
     const output = applyRelayOutputPolicy(model, withProviderDefaultThinking(model, options), relayOutputPreferencesForModel, isSummary);
-    return originalStreamSimple(withRelayAnthropicThinking(output.model), context, needsRepair(model) ? withRelayRepairFetch(output.options) : output.options);
+    const request = prepareRelayModelRequest(output.model, output.options);
+    return originalStreamSimple(request.model, context, request.options);
   }) as ModelRuntime["streamSimple"];
 
   const originalStream = modelRuntime.stream.bind(modelRuntime);
   modelRuntime.stream = ((model, context, options) => {
     const output = applyRelayOutputPolicy(model, withProviderDefaultThinking(model, options), relayOutputPreferencesForModel);
-    return originalStream(withRelayAnthropicThinking(output.model), context, needsRepair(model) ? withRelayRepairFetch(output.options) : output.options);
+    const request = prepareRelayModelRequest(output.model, output.options);
+    return originalStream(request.model, context, request.options);
   }) as ModelRuntime["stream"];
 }

@@ -1,8 +1,12 @@
 import { isComputerUseApprovalPolicy, type ComputerUseApprovalPolicy } from "./computer-use-approval-policy";
-import type { SessionEntry, SessionInfo } from "./types";
+import type { AgentMessage, SessionEntry, SessionInfo } from "./types";
 
 export const SESSION_SIDE_QUESTION_TYPE = "meteoragent-side-question-v1";
 export const SIDE_QUESTION_APPROVAL_TYPE = "meteoragent-side-question-approval-v1";
+
+export function isSideQuestionDivider(message: AgentMessage): boolean {
+  return message.role === "custom" && message.customType === SESSION_SIDE_QUESTION_TYPE;
+}
 
 export function readSideQuestionParent(
   entry: { type?: unknown; customType?: unknown; data?: unknown },

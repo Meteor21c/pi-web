@@ -71,6 +71,7 @@ export async function PATCH(req: Request) {
       tools: source.tools,
       loadSkills: source.loadSkills,
       loadExtensions: source.loadExtensions,
+      mcp: source.mcp,
       promptMode: source.promptMode,
       model: source.model,
       thinking: source.thinking,

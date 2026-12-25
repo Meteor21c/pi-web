@@ -19,6 +19,8 @@ const fs = require("fs");
 const { getHelpText, parseLaunchOptions } = require("./pi-web-options");
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { wireChildProcessLifecycle } = require("./process-lifecycle");
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const { preparePreviewSecrets } = require("./rotate-preview-secrets");
 
 let launchOptions;
 try {
@@ -68,6 +70,11 @@ const passwordEnabled = Boolean(process.env.PI_WEB_PASSWORD);
 
 if (!fs.existsSync(nextDir)) {
   console.error("Build artifacts not found. Please report this issue.");
+  process.exit(1);
+}
+
+// Fail closed even on loopback so baked-in Next preview secrets cannot bypass proxy.ts.
+if (!preparePreviewSecrets(nextDir)) {
   process.exit(1);
 }
 

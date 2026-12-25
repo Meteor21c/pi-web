@@ -2,10 +2,11 @@
 
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
-import { vs } from "react-syntax-highlighter/dist/cjs/styles/prism";
-import { vscDarkPlus } from "react-syntax-highlighter/dist/cjs/styles/prism";
+import vs from "react-syntax-highlighter/dist/cjs/styles/prism/vs";
+import vscDarkPlus from "react-syntax-highlighter/dist/cjs/styles/prism/vsc-dark-plus";
 import { useTheme } from "@/hooks/useTheme";
 import { useI18n } from "@/hooks/useI18n";
+import { useFoldInPlace } from "@/hooks/useFoldInPlace";
 import { copyText } from "@/lib/clipboard";
 import { ImagePreview } from "./ImagePreview";
 
@@ -437,12 +438,18 @@ export const CodeBlock = memo(function CodeBlock({ code, lang, headerAction, isS
   const { t } = useI18n();
   const [copied, setCopied] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const { ref: headerRef, holdPlace } = useFoldInPlace<HTMLDivElement>(expanded);
   const lineCount = code ? code.split("\n").length : 0;
   // Keep ordinary snippets immediately readable. Large model-generated files
   // are secondary detail for most users, so they start as one compact row and
   // only pay the syntax-highlighting/rendering cost when explicitly opened.
   const collapsible = lineCount > 18 || code.length > 1_600;
   const codeVisible = !collapsible || expanded;
+
+  const toggleExpanded = () => {
+    if (expanded) holdPlace();
+    setExpanded((value) => !value);
+  };
 
   const copy = () => {
     copyText(code).then(() => {
@@ -453,13 +460,22 @@ export const CodeBlock = memo(function CodeBlock({ code, lang, headerAction, isS
 
   return (
     <div className={["markdown-code-block", !codeVisible ? "is-collapsed" : ""].filter(Boolean).join(" ")}>
-      <div className="markdown-code-header">
+      <div ref={headerRef} className="markdown-code-header">
         <span className="markdown-code-summary">
-          <span className="markdown-code-lang">{lang || "text"}</span>
-          {collapsible && (
-            <span className="markdown-code-size">
-              {t("chat.codeLines", { count: lineCount })}
-            </span>
+          {collapsible ? (
+            <button
+              type="button"
+              onClick={toggleExpanded}
+              className="markdown-code-lang-button"
+              aria-expanded={expanded}
+            >
+              <span className="markdown-code-lang">{lang || "text"}</span>
+              <span className="markdown-code-size">
+                {t("chat.codeLines", { count: lineCount })}
+              </span>
+            </button>
+          ) : (
+            <span className="markdown-code-lang">{lang || "text"}</span>
           )}
         </span>
         <div className="markdown-code-actions">
@@ -474,7 +490,7 @@ export const CodeBlock = memo(function CodeBlock({ code, lang, headerAction, isS
           {collapsible && (
             <button
               type="button"
-              onClick={() => setExpanded((value) => !value)}
+              onClick={toggleExpanded}
               className="markdown-code-action markdown-code-toggle"
               aria-expanded={expanded}
             >

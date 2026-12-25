@@ -1,7 +1,14 @@
 import type { InlineExtension } from "@earendil-works/pi-coding-agent";
+import packageJson from "../package.json";
 
 export const METEORAGENT_NAME = "MeteorAgent";
 export const METEORAGENT_SHORT_NAME = "Magent";
+const appVersion = process.env.NEXT_PUBLIC_APP_VERSION ?? packageJson.version;
+const runtime = process.env.METEORAGENT_DESKTOP_PLATFORM ? "Desktop" : "Web";
+const platform = process.platform === "darwin" ? "macOS" : process.platform === "win32" ? "Windows" : process.platform;
+/** Identify the app build in relay logs without sending a device or account identifier. */
+export const METEORAGENT_USER_AGENT = `${METEORAGENT_NAME}/${appVersion} (${runtime}; ${platform}; ${process.arch})`;
+
 export const METEORAGENT_REPLY_GUIDANCE = [
   "Use the reply language explicitly requested by the user or specified in their instructions. Otherwise, match the latest substantive user request in both progress updates and the final answer.",
   "For short continuations, keep the established language. Tool results, file contents, quotations, and internal task reminders do not set the reply language.",

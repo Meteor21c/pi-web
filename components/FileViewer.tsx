@@ -6,11 +6,12 @@ import {
   createElement as renderSyntaxNode,
   type SyntaxHighlighterProps,
 } from "react-syntax-highlighter";
-import { vs } from "react-syntax-highlighter/dist/cjs/styles/prism";
-import { vscDarkPlus } from "react-syntax-highlighter/dist/cjs/styles/prism";
+import vs from "react-syntax-highlighter/dist/cjs/styles/prism/vs";
+import vscDarkPlus from "react-syntax-highlighter/dist/cjs/styles/prism/vsc-dark-plus";
 import ReactMarkdown from "react-markdown";
 import { useTheme } from "@/hooks/useTheme";
 import { useFileContextMenu } from "@/hooks/useFileContextMenu";
+import { useLazyMarkdownPlugins } from "@/hooks/useLazyMarkdownPlugins";
 import {
   DOCX_PREVIEW_MAX_BYTES,
   getFileExt,
@@ -24,9 +25,11 @@ import { resolveLocalFileHref, shouldOpenLocalFileInApp } from "@/lib/file-links
 import { parseFrontmatter } from "@/lib/frontmatter";
 import { markdownPreviewRehypePlugins, markdownPreviewRemarkPlugins, markdownUrlTransform, normalizeDisplayMath } from "@/lib/markdown";
 import { CodeBlock, MermaidBlock } from "./MermaidBlock";
+import { DiffCodeBlock } from "./DiffCodeBlock";
 import { FrontmatterCard } from "./FrontmatterCard";
 import { FileActionsMenu, UnpreviewableFileActions } from "./FileActions";
 import { parseUnifiedPatch } from "@/lib/patch";
+import type { TextEditInfo } from "@/lib/text-edit";
 import type { GitFileDiffResponse } from "@/lib/git-types";
 import { useI18n } from "@/hooks/useI18n";
 import {
@@ -60,6 +63,7 @@ interface FileData {
   size: number;
   nextOffset: number;
   truncated: boolean;
+  edit?: TextEditInfo;
 }
 
 const SOURCE_HIGHLIGHT_MAX_LINES = 1_000;
@@ -1171,6 +1175,14 @@ function TextFileViewer({
   });
   const onStateChangeRef = useRef(onStateChange);
   const [selectedLineRange, setSelectedLineRange] = useState<SelectedLineRange | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [draftText, setDraftText] = useState("");
+  const [baseHash, setBaseHash] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [conflict, setConflict] = useState<{ latestHash: string; latestContent?: string } | null>(null);
+  const editingRef = useRef(false);
+  editingRef.current = editing;
 
   onStateChangeRef.current = onStateChange;
 
@@ -1200,6 +1212,11 @@ function TextFileViewer({
     autoDiffAppliedRef.current = false;
     setDisplayMode(requestedInitialDisplayMode);
     setWrapLines(initialWrapLines);
+    setEditing(false);
+    setDraftText("");
+    setBaseHash(null);
+    setSaveError(null);
+    setConflict(null);
 
     return () => {
       onStateChangeRef.current?.({ ...viewerStateRef.current });
@@ -1295,7 +1312,7 @@ function TextFileViewer({
     if (!watchEnabled) return;
 
     const synchronize = () => {
-      void fetchContent(filePath);
+      if (!editingRef.current) void fetchContent(filePath);
       void fetchGitDiff(filePath);
     };
 
@@ -1362,6 +1379,7 @@ function TextFileViewer({
     () => (data?.language === "markdown" ? normalizeDisplayMath(data.content) : ""),
     [data],
   );
+  const previewRehypePlugins = useLazyMarkdownPlugins(markdownPreviewRehypePlugins);
 
   const frontmatter = useMemo(
     () => (data?.language === "markdown" ? parseFrontmatter(data.content) : null),
@@ -1374,6 +1392,85 @@ function TextFileViewer({
   const isHtml = language === "html";
   const isMarkdown = language === "markdown";
   const hasPreview = !data?.truncated && (isHtml || isMarkdown);
+  const canEdit = Boolean(
+    data
+    && !data.truncated
+    && data.previewKind !== "binary"
+    && !isDeletedDiff
+    && data.edit?.editable,
+  );
+  const normalizedOriginal = useMemo(() => (data?.content ?? "").replace(/\r\n/g, "\n"), [data?.content]);
+  const isDirty = editing && draftText !== normalizedOriginal;
+
+  const startEditing = useCallback(() => {
+    if (!data?.edit?.editable || data.truncated || isDeletedDiff) return;
+    setDraftText(data.content.replace(/\r\n/g, "\n"));
+    setBaseHash(data.edit.sha256);
+    setSaveError(null);
+    setConflict(null);
+    setEditing(true);
+    if (displayMode !== "source") updateDisplayMode("source");
+  }, [data, displayMode, isDeletedDiff, updateDisplayMode]);
+
+  const cancelEditing = useCallback(() => {
+    setEditing(false);
+    setSaveError(null);
+    setConflict(null);
+  }, []);
+
+  const saveEditedFile = useCallback(async (overrideHash?: string) => {
+    const hashToUse = overrideHash ?? baseHash;
+    if (!hashToUse || saving) return;
+    setSaving(true);
+    setSaveError(null);
+    try {
+      const response = await fetch(getFileApiUrl(filePath, "read", sourceSessionId, { projectId }), {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: draftText, expectedHash: hashToUse }),
+      });
+      const payload = await response.json() as {
+        sha256?: string;
+        size?: number;
+        conflict?: boolean;
+        latestHash?: string;
+        latestContent?: string;
+        error?: string;
+      };
+      if (response.status === 409 && payload.conflict && payload.latestHash) {
+        setConflict({ latestHash: payload.latestHash, latestContent: payload.latestContent });
+        return;
+      }
+      if (!response.ok || !payload.sha256) {
+        setSaveError(payload.error ?? t("files.saveFailed"));
+        return;
+      }
+      setConflict(null);
+      setBaseHash(payload.sha256);
+      setData((current) => current ? {
+        ...current,
+        content: draftText,
+        size: payload.size ?? current.size,
+        edit: { editable: true, sha256: payload.sha256! },
+      } : current);
+      setEditing(false);
+      void fetchGitDiff(filePath);
+    } catch (cause) {
+      setSaveError(cause instanceof Error ? cause.message : t("files.saveFailed"));
+    } finally {
+      setSaving(false);
+    }
+  }, [baseHash, draftText, fetchGitDiff, filePath, projectId, saving, sourceSessionId, t]);
+
+  const reloadFromConflict = useCallback(() => {
+    if (!conflict) return;
+    setEditing(false);
+    setConflict(null);
+    setSaveError(null);
+    void fetchContent(filePath);
+    void fetchGitDiff(filePath);
+  }, [conflict, fetchContent, fetchGitDiff, filePath]);
+
   const effectiveDisplayMode = isDeletedDiff ? "diff" : displayMode;
   const useLightweightSource = sourceLines.length > SOURCE_HIGHLIGHT_MAX_LINES
     && !(effectiveDisplayMode === "diff" && hasGitDiff)
@@ -1628,7 +1725,47 @@ function TextFileViewer({
           )}
 
           <div className="file-viewer-actions">
-            {(onAtMention || onMentionLines) && (
+            {editing ? (
+              <>
+                {isDirty && (
+                  <span style={{ fontSize: 11, color: "var(--warning-text, #d97706)", marginRight: 4 }}>
+                    {t("files.unsaved")}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  className="file-viewer-mode-button"
+                  disabled={saving || !isDirty}
+                  onClick={() => void saveEditedFile()}
+                  style={{
+                    background: isDirty ? "var(--accent)" : "var(--bg-selected)",
+                    color: isDirty ? "#fff" : "var(--text-muted)",
+                    padding: "2px 8px",
+                  }}
+                >
+                  {saving ? t("files.saving") : t("files.save")}
+                </button>
+                <button
+                  type="button"
+                  className="file-viewer-mode-button"
+                  disabled={saving}
+                  onClick={cancelEditing}
+                  style={{ padding: "2px 8px" }}
+                >
+                  {t("files.cancelEdit")}
+                </button>
+              </>
+            ) : canEdit ? (
+              <button
+                type="button"
+                className="file-viewer-mode-button"
+                onClick={startEditing}
+                style={{ padding: "2px 8px" }}
+              >
+                {t("files.edit")}
+              </button>
+            ) : null}
+            {(onAtMention || onMentionLines) && !editing && (
               <button
                 type="button"
                 onPointerDown={(event) => event.preventDefault()}
@@ -1713,6 +1850,41 @@ function TextFileViewer({
         </div>
       )}
 
+      {editing && (saveError || conflict) && (
+        <div
+          role="alert"
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            padding: "6px 12px",
+            borderBottom: "1px solid var(--border)",
+            background: conflict ? "rgba(245, 158, 11, 0.12)" : "rgba(239, 68, 68, 0.12)",
+            color: conflict ? "var(--text)" : "#f87171",
+            fontSize: 12,
+          }}
+        >
+          <span>{conflict ? t("files.conflictBanner") : saveError}</span>
+          {conflict && (
+            <div style={{ display: "flex", gap: 6 }}>
+              <button type="button" className="file-viewer-mode-button" onClick={reloadFromConflict}>
+                {t("files.reloadDisk")}
+              </button>
+              <button
+                type="button"
+                className="file-viewer-mode-button"
+                disabled={saving}
+                onClick={() => void saveEditedFile(conflict.latestHash)}
+              >
+                {t("files.overwriteAnyway")}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Content area */}
       <div
         ref={contentRef}
@@ -1723,7 +1895,37 @@ function TextFileViewer({
         }}
         style={{ flex: 1, overflow: "auto", background: "var(--bg)", paddingBottom: data?.truncated ? 48 : undefined }}
       >
-        {effectiveDisplayMode === "diff" && hasGitDiff ? (
+        {editing ? (
+          <textarea
+            aria-label={t("files.edit")}
+            value={draftText}
+            onChange={(event) => setDraftText(event.target.value)}
+            onKeyDown={(event) => {
+              if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+                event.preventDefault();
+                if (isDirty) void saveEditedFile();
+              } else if (event.key === "Escape" && !isDirty) {
+                event.preventDefault();
+                cancelEditing();
+              }
+            }}
+            spellCheck={false}
+            style={{
+              width: "100%",
+              height: "100%",
+              minHeight: "100%",
+              resize: "none",
+              border: "none",
+              outline: "none",
+              padding: "12px 16px",
+              background: "var(--bg)",
+              color: "var(--text)",
+              ...FILE_CODE_STYLE,
+              whiteSpace: wrapLines ? "pre-wrap" : "pre",
+              tabSize: 2,
+            }}
+          />
+        ) : effectiveDisplayMode === "diff" && hasGitDiff ? (
           <DiffView patch={gitDiff.patch!} />
         ) : isHtml && effectiveDisplayMode === "preview" ? (
           <iframe
@@ -1740,7 +1942,7 @@ function TextFileViewer({
             {frontmatter?.data && <FrontmatterCard data={frontmatter.data} />}
             <ReactMarkdown
               remarkPlugins={markdownPreviewRemarkPlugins}
-              rehypePlugins={markdownPreviewRehypePlugins}
+              rehypePlugins={previewRehypePlugins}
               urlTransform={onOpenFile ? markdownUrlTransform : undefined}
               components={{
                 code({ className, children, ...props }) {
@@ -1750,6 +1952,9 @@ function TextFileViewer({
                   if (isBlock) {
                     if (lang === "mermaid") {
                       return <MermaidBlock code={raw.replace(/\n$/, "")} defaultPreview />;
+                    }
+                    if (lang === "diff" || lang === "patch") {
+                      return <DiffCodeBlock code={raw.replace(/\n$/, "")} lang={lang} />;
                     }
                     return <CodeBlock code={raw.replace(/\n$/, "")} lang={lang} />;
                   }

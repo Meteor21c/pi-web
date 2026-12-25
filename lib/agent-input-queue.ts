@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { contentText, type ImageContent, type UserMessage } from "@earendil-works/pi-ai";
 import type { ChatDraft } from "./draft-store";
+import { splitFileAttachmentPaths } from "./file-attachments";
 import type { AgentSessionLike } from "./pi-types";
 
 export type QueueKind = "steer" | "followUp";
@@ -12,6 +13,7 @@ export interface QueuedInput {
   kind: QueueKind;
   text: string;
   imageCount: number;
+  fileCount?: number;
 }
 
 export interface QueuedMessages {
@@ -91,9 +93,14 @@ export class AgentInputQueue {
   private draftFor(message: UserMessage, text: string): ChatDraft {
     const images = typeof message.content === "string" ? [] : message.content.filter((block) => block.type === "image");
     const metadata = images.map((image) => this.imageDrafts.get(image));
+    const original = metadata.find((draft) => draft !== undefined);
+    const modelPrompt = splitFileAttachmentPaths(text);
+    const draft = original ? splitFileAttachmentPaths(original.text) : modelPrompt;
+    const filePaths = draft.filePaths.length ? draft.filePaths : modelPrompt.filePaths;
     return {
-      value: metadata.find((draft) => draft !== undefined)?.text ?? text,
+      value: draft.text,
       images: images.map(({ data, mimeType }, index) => ({ data, mimeType, filePath: metadata[index]?.filePath })),
+      ...(filePaths.length ? { filePaths } : {}),
     };
   }
 
@@ -102,7 +109,10 @@ export class AgentInputQueue {
     const followUp = this.state("followUp");
     const items = (["steer", "followUp"] as const).flatMap((kind): QueuedInput[] => {
       const state = kind === "steer" ? steering : followUp;
-      if (!state.rows) return state.texts.map((text) => ({ kind, text, imageCount: 0 }));
+      if (!state.rows) return state.texts.map((input) => {
+        const { text, filePaths } = splitFileAttachmentPaths(input);
+        return { kind, text, imageCount: 0, ...(filePaths.length ? { fileCount: filePaths.length } : {}) };
+      });
       return state.rows.map(({ message, text }) => {
         const draft = this.draftFor(message, text);
         return {
@@ -110,6 +120,7 @@ export class AgentInputQueue {
           kind,
           text: draft.value,
           imageCount: draft.images.length,
+          ...(draft.filePaths?.length ? { fileCount: draft.filePaths.length } : {}),
         };
       });
     });

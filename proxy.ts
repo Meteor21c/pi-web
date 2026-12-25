@@ -1,4 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
+import { pageFramingHeaders } from "@/lib/frame-ancestors";
 import {
   isApiRequestAllowed,
   isApiRequestHostAllowed,
@@ -10,9 +11,20 @@ import {
   PI_WEB_SESSION_COOKIE,
 } from "@/lib/web-auth";
 
+function isApiPath(pathname: string): boolean {
+  return pathname === "/api" || pathname.startsWith("/api/");
+}
+
 export function proxy(request: NextRequest) {
-  const isApiRequest = request.nextUrl.pathname === "/api"
-    || request.nextUrl.pathname.startsWith("/api/");
+  const response = routeRequest(request);
+  if (!isApiPath(request.nextUrl.pathname)) {
+    for (const [key, value] of pageFramingHeaders()) response.headers.set(key, value);
+  }
+  return response;
+}
+
+function routeRequest(request: NextRequest): NextResponse {
+  const isApiRequest = isApiPath(request.nextUrl.pathname);
   const isTrustedRequest = isApiRequest
     ? isApiRequestAllowed(request)
     : isApiRequestHostAllowed(request);

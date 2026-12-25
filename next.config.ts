@@ -15,8 +15,14 @@ const nextConfig: NextConfig = {
   // Disable the Next.js dev-tools indicator bubble (left-bottom "N" button).
   // It is dev-only UI from the framework itself and has no i18n coverage.
   devIndicators: false,
-  // Keep generated route cache files outside the installed desktop package.
-  ...(process.env.METEORAGENT_DESKTOP_PLATFORM ? { experimental: { isrFlushToDisk: false } } : {}),
+  // Keep generated route cache files outside the installed desktop package,
+  // and raise proxy body buffering above the 100 MB upload cap.
+  experimental: {
+    proxyClientMaxBodySize: "128mb",
+    ...(process.env.METEORAGENT_DESKTOP_PLATFORM ? { isrFlushToDisk: false } : {}),
+  },
+  // Disable /_next/image optimizer and its sharp/libheif attack surface.
+  images: { unoptimized: true },
   outputFileTracingRoot: configDir,
   serverExternalPackages: [
     "node-pty",

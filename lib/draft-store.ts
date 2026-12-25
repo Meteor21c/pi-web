@@ -12,6 +12,7 @@ export function toChatDraftImage({ data, mimeType, filePath }: ChatDraftImage): 
 export interface ChatDraft {
   value: string;
   images: ChatDraftImage[];
+  filePaths?: string[];
 }
 
 const drafts = new Map<string, ChatDraft>();
@@ -20,11 +21,12 @@ function cloneDraft(draft: ChatDraft): ChatDraft {
   return {
     value: draft.value,
     images: draft.images.map((image) => ({ ...image })),
+    ...(draft.filePaths?.length ? { filePaths: [...new Set(draft.filePaths)] } : {}),
   };
 }
 
 function isEmptyDraft(draft: ChatDraft): boolean {
-  return !draft.value && draft.images.length === 0;
+  return !draft.value && draft.images.length === 0 && !draft.filePaths?.length;
 }
 
 export function getDraft(key: string): ChatDraft | null {
@@ -55,14 +57,18 @@ export function mergeRestoredSubmissionDraft(
   submittedImages: ChatDraftImage[] | undefined,
   currentText: string,
   currentImages: ChatDraftImage[],
+  submittedFilePaths?: string[],
+  currentFilePaths?: string[],
 ): ChatDraft {
   const images = [...(submittedImages ?? []), ...currentImages]
     .filter(isBase64ImageWithinLimits)
     .map(toChatDraftImage);
+  const filePaths = [...new Set([...(submittedFilePaths ?? []), ...(currentFilePaths ?? [])])];
 
   return {
     value: mergeRestoredSubmissionText(submittedText, currentText),
     images,
+    ...(filePaths.length ? { filePaths } : {}),
   };
 }
 
@@ -70,6 +76,7 @@ export function restoreDraftSubmission(
   key: string,
   text: string,
   images?: ChatDraftImage[],
+  filePaths?: string[],
 ): ChatDraft {
   const current = getDraft(key) ?? { value: "", images: [] };
   const restored = mergeRestoredSubmissionDraft(
@@ -77,6 +84,8 @@ export function restoreDraftSubmission(
     images,
     current.value,
     current.images,
+    filePaths,
+    current.filePaths,
   );
   setDraft(key, restored);
   return restored;
@@ -98,7 +107,7 @@ export function rekeyDraft(
   if (!previous) return next;
 
   const merged = next
-    ? mergeRestoredSubmissionDraft(next.value, next.images, previous.value, previous.images)
+    ? mergeRestoredSubmissionDraft(next.value, next.images, previous.value, previous.images, next.filePaths, previous.filePaths)
     : previous;
   setDraft(nextKey, merged);
   return cloneDraft(merged);

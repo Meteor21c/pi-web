@@ -1,4 +1,6 @@
 import { NextResponse } from "next/server";
+import { METEORAGENT_USER_AGENT } from "@/lib/meteoragent-brand";
+import { isRelayModelEndpoint } from "@/lib/relay-config";
 import { resolveModelDiscoveryAuth } from "@/lib/model-discovery-auth";
 import { buildModelsListUrl, parseDiscoveredModels } from "@/lib/model-discovery";
 import { readRelayGroups } from "@/lib/relay-group-store";
@@ -65,9 +67,13 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: `No API key found for "${providerName}"` }, { status: 400 });
     }
 
+    const headers = buildHeaders(api, auth.apiKey, auth.headers);
+    if (isRelayModelEndpoint(providerName, baseUrl) && !headers.has("user-agent")) {
+      headers.set("User-Agent", METEORAGENT_USER_AGENT);
+    }
     const response = await fetch(endpoint, {
       cache: "no-store",
-      headers: buildHeaders(api, auth.apiKey, auth.headers),
+      headers,
       signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
     });
     const responseText = await response.text();

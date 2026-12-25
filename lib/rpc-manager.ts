@@ -1,6 +1,6 @@
 import { getCurrentSystemMessage, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import type { ImageContent } from "@earendil-works/pi-ai";
-import { createAgentSessionFromServices, createAgentSessionServices, defineTool, getAgentDir, initTheme, SessionManager, SettingsManager, Theme } from "@earendil-works/pi-coding-agent";
+import { createAgentSessionFromServices, createAgentSessionServices, createEventBus, defineTool, getAgentDir, initTheme, SessionManager, SettingsManager, Theme } from "@earendil-works/pi-coding-agent";
 import { createSessionStorageDirectory, openStoredSession } from "./session-storage";
 import { projectSessionReferences } from "./session-reference";
 import { Type } from "typebox";
@@ -13,6 +13,16 @@ import { validateAgentImages } from "./image-attachments";
 import { AgentInputQueue } from "./agent-input-queue";
 import { invalidateModelsCache } from "./models-cache";
 import { withSavedRelayContextWindow } from "./models-config-store";
+import { createBuiltinMcpAndCodemodeExtensions } from "./mcp-runtime";
+import {
+  rememberWebCards,
+  resolveWebCardModule,
+  resolveWebCards,
+  WebPluginHost,
+  type WebCard,
+  type WebCardClaim,
+  type WebCardModuleRef,
+} from "./web-plugins";
 import { createMeteorAgentBrandExtension, METEORAGENT_REPLY_GUIDANCE, rebrandMeteorAgentSystemPrompt } from "./meteoragent-brand";
 import {
   filterModelScopeByProviders,
@@ -24,11 +34,14 @@ import { readRelayGroups, relayAuthorizedModelIdsByProvider } from "./relay-grou
 import {
   createProjectCommandBashExtension,
   createProjectCommandBashOperations,
-  preferUserBashExtension,
+  createProjectCommandPowerShellExtension,
+  createProjectCommandShellExtensions,
+  preferUserProjectCommandExtensions,
 } from "./project-command-env";
 import { cacheSessionPath, getLatestModelChange, invalidateSessionListCache, persistPreparedSession, resolveSessionIdByPath, resolveSessionPath } from "./session-reader";
 import { SESSION_FORK_ORIGIN_TYPE, type SessionForkOrigin } from "./session-fork-origin";
 import { SESSION_SIDE_QUESTION_TYPE, SIDE_QUESTION_APPROVAL_TYPE, readSideQuestionApproval, readSideQuestionMeta, sideQuestionTitle, type SideQuestionMeta } from "./session-side-question";
+import { createSideBlockedToolsExtension } from "./side-tool-policy";
 import { formatSessionForkTitle, prepareSessionForkOrigin } from "./session-fork-store";
 import { getProjectTrustStatus, projectTrustReloadOptions } from "./project-trust";
 import { desktopProjectSessionBlocked, getActiveProjectRoots, getNamedProject, getProjectSnapshot, isProjectDirectory, sessionProjectId, setSessionProject } from "./project-store";
@@ -198,6 +211,12 @@ type ActiveCustomUi = {
   width: number;
   resolve: (value: unknown) => void;
   settled: boolean;
+  webCard?:
+    | { kind: "tool"; toolCallId: string }
+    | { kind: "command"; placement: "float" | "panel"; props?: unknown };
+  cardModule?: WebCardModuleRef;
+  cardProps?: () => unknown;
+  cardOnMessage?: (message: unknown) => void;
 };
 
 type ExtensionUiRequestBody = Record<string, unknown> & {
@@ -222,6 +241,7 @@ type AgentSessionWrapperOptions = {
   onAgentRunComplete?: AgentRunCompleteListener;
   suppressCompletionNotifications?: boolean;
   loadedSideQuestionImageAlias?: string;
+  webPluginHost?: WebPluginHost;
 };
 
 const IDLE_RESET_EVENT_TYPES = new Set([
@@ -319,6 +339,8 @@ const COMMANDS_ALLOWED_DURING_SESSION_REPLACEMENT = new Set([
   "get_commands",
   "extension_ui_response",
   "extension_ui_input",
+  "extension_ui_card_message",
+  "extension_ui_card_fallback",
 ]);
 
 export interface RpcSessionStartOptions {
@@ -435,6 +457,7 @@ export class AgentSessionWrapper {
   private readonly suppressCompletionNotifications: boolean;
   private sideQuestion?: SideQuestionMeta;
   private loadedSideQuestionImageAlias?: string;
+  private readonly webPluginHost?: WebPluginHost;
   private readonly clearToolFileChangeTracking: () => void;
   private unsubscribe: (() => void) | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -457,6 +480,7 @@ export class AgentSessionWrapper {
     const entries = (inner.sessionManager?.getEntries?.() ?? []) as unknown as SessionEntry[];
     this.sideQuestion = desktopRuntime() ? readSideQuestionMeta(entries, inner.sessionId) : undefined;
     this.loadedSideQuestionImageAlias = options.loadedSideQuestionImageAlias;
+    this.webPluginHost = options.webPluginHost;
     const savedWorkMode = readSessionWorkMode(entries, this.promptSelection?.mode);
     this.workModeState = this.sideQuestion ? { ...savedWorkMode, workMode: "auto", pendingWorkMode: null } : savedWorkMode;
     this.refreshRelayContextWindow();
@@ -1148,7 +1172,7 @@ export class AgentSessionWrapper {
         this.extensionStatuses.clear();
         this.resetExtensionWidgetsForReload();
         // Refresh the package settings before ResourceLoader resolves packages.
-        await this.inner.settingsManager.reload?.();
+        await this.inner.settingsManager?.reload?.();
         this.syncProjectTrust();
         await this.inner.reload();
         this.autoApprovedLaunches.clear();
@@ -1342,9 +1366,13 @@ export class AgentSessionWrapper {
       }
       const mode = this.effectiveSubagentMode();
       const planTools = selection?.mode === "plan" ? this.allowedPlanTools() : undefined;
+      // Side questions keep the parent's exact tool declarations to hit the
+      // parent's prompt cache, blocking disallowed tools at call time instead.
+      const keepSideCacheToolSchemas = Boolean(this.sideQuestion) && !planTools;
       const allowsTool = (tool: { name: string }) => {
         if (planTools) return planTools.has(tool.name);
         if (!showGoalTool && tool.name === GOAL_REPORT_TOOL) return false;
+        if (keepSideCacheToolSchemas) return true;
         return mode !== "off" || !SUBAGENT_CONTROL_TOOLS.has(tool.name);
       };
       projectedMessages = projectedMessages.map((message) => message.role === "system" ? {
@@ -1376,6 +1404,9 @@ export class AgentSessionWrapper {
         && (context.toolCall.name !== USER_QUESTION_TOOL || blockingQuestion.id !== context.toolCall.id)
         && this.inner.getActiveToolNames().includes(USER_QUESTION_TOOL)) {
         return { block: true, reason: "Wait for the user's answer before making another tool call." };
+      }
+      if (this.sideQuestion && SUBAGENT_CONTROL_TOOLS.has(context.toolCall.name)) {
+        return { block: true, reason: `"${context.toolCall.name}" was blocked: side questions cannot delegate or control subagents.` };
       }
       return this.guardToolCall(context.toolCall.name, context.args) ?? await previousBeforeTool?.(context, signal);
     };
@@ -2277,6 +2308,16 @@ export class AgentSessionWrapper {
         return null;
       }
 
+      case "extension_ui_card_message": {
+        this.handleExtensionUiCardMessage(command.id as string, command.message);
+        return null;
+      }
+
+      case "extension_ui_card_fallback": {
+        this.handleExtensionUiCardFallback(command.id as string);
+        return null;
+      }
+
       case "set_auto_retry": {
         this.inner.setAutoRetryEnabled(command.enabled as boolean);
         return null;
@@ -2410,7 +2451,46 @@ export class AgentSessionWrapper {
     return this.shutdownPromise;
   }
 
+  getWebCards(): Map<string, WebCard> {
+    if (!this.webPluginHost) return new Map();
+    const cards = resolveWebCards(
+      this.webPluginHost.getRegistrations(),
+      this.inner.getAllTools(),
+    );
+    rememberWebCards(this.cwd, cards);
+    return cards;
+  }
+
+  getCustomUiCardModule(requestId: string): WebCardModuleRef | null {
+    return this.activeCustomUis.get(requestId)?.cardModule ?? null;
+  }
+
+  private resolveCommandCardModule(entry: string): WebCardModuleRef | null {
+    const loader = this.inner.resourceLoader as unknown as {
+      getExtensions?: () => { extensions?: Array<{ path?: string; sourceInfo?: unknown }> };
+    };
+    const extensions = loader?.getExtensions?.()?.extensions ?? [];
+    for (const ext of extensions) {
+      const sourceInfo = ext.sourceInfo ?? (ext.path ? { path: ext.path } : undefined);
+      const resolved = resolveWebCardModule(sourceInfo, entry);
+      if (resolved) return resolved;
+    }
+    return null;
+  }
+
   private resolveExtensionUiResponse(response: ExtensionUiResponse): void {
+    const custom = this.activeCustomUis.get(response.id);
+    if (custom) {
+      const value = "cancelled" in response && response.cancelled
+        ? undefined
+        : "customValue" in response
+          ? response.customValue
+          : "value" in response
+            ? response.value
+            : undefined;
+      this.closeCustomUi(response.id, value);
+      return;
+    }
     const pending = this.pendingUiResponses.get(response.id);
     if (!pending) return;
     pending.resolve(response);
@@ -2630,6 +2710,17 @@ export class AgentSessionWrapper {
       : 92;
   }
 
+  private readCardProps(custom: ActiveCustomUi): unknown {
+    if (!custom.cardProps) return undefined;
+    try {
+      const raw = custom.cardProps();
+      const serialized = JSON.stringify(raw);
+      return serialized === undefined ? undefined : JSON.parse(serialized);
+    } catch {
+      return undefined;
+    }
+  }
+
   private emitCustomUiRender(id: string, custom: ActiveCustomUi): void {
     let lines: string[];
     try {
@@ -2637,11 +2728,15 @@ export class AgentSessionWrapper {
     } catch (error) {
       lines = [`Extension custom UI render failed: ${error instanceof Error ? error.message : String(error)}`];
     }
+    const webCard = custom.webCard?.kind === "command"
+      ? { ...custom.webCard, props: this.readCardProps(custom) }
+      : custom.webCard;
     const event = {
       type: "extension_ui_request",
       id,
       method: "custom",
       lines,
+      ...(webCard ? { webCard } : {}),
     } as ExtensionUiRequest as AgentEvent;
     this.pendingUiRequests.set(id, event);
     this.emit(event);
@@ -2685,6 +2780,32 @@ export class AgentSessionWrapper {
     }
   }
 
+  private handleExtensionUiCardMessage(id: string, message: unknown): void {
+    const custom = this.activeCustomUis.get(id);
+    if (!custom || !custom.cardOnMessage) return;
+    try {
+      custom.cardOnMessage(message);
+      if (this.activeCustomUis.has(id)) this.emitCustomUiRender(id, custom);
+    } catch (error) {
+      this.emit({
+        type: "extension_error",
+        extensionPath: `custom-ui:${id}`,
+        event: "custom_ui_card_message",
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  private handleExtensionUiCardFallback(id: string): void {
+    const custom = this.activeCustomUis.get(id);
+    if (!custom || !custom.webCard) return;
+    custom.webCard = undefined;
+    custom.cardModule = undefined;
+    custom.cardProps = undefined;
+    custom.cardOnMessage = undefined;
+    if (this.activeCustomUis.has(id)) this.emitCustomUiRender(id, custom);
+  }
+
   private requestExtensionCustomUi<T>(
     factory: unknown,
     options?: unknown,
@@ -2723,9 +2844,14 @@ export class AgentSessionWrapper {
       const onStop = () => done(undefined as T);
       stopSignal.addEventListener("abort", onStop, { once: true });
 
+      let claimed: WebCardClaim | null = null;
+      this.webPluginHost?.onClaim((claim) => {
+        claimed = claim;
+      });
       Promise.resolve()
         .then(() => completed ? undefined : factory(tui, PLAIN_TEXT_THEME, CUSTOM_UI_KEYBINDINGS, done))
         .then((component) => {
+          this.webPluginHost?.onClaim(null);
           if (completed) {
             try {
               (component as CustomUiComponent | undefined)?.dispose?.();
@@ -2744,10 +2870,24 @@ export class AgentSessionWrapper {
             resolve: (value) => finish(value as T),
             settled: false,
           };
+          if (claimed) {
+            if ("toolCallId" in claimed) {
+              custom.webCard = { kind: "tool", toolCallId: claimed.toolCallId };
+            } else {
+              const cardModule = this.resolveCommandCardModule(claimed.entry);
+              if (cardModule) {
+                custom.cardModule = cardModule;
+                custom.cardProps = claimed.props;
+                custom.cardOnMessage = claimed.onMessage;
+                custom.webCard = { kind: "command", placement: claimed.placement };
+              }
+            }
+          }
           this.activeCustomUis.set(id, custom);
           this.emitCustomUiRender(id, custom);
         })
         .catch((error) => {
+          this.webPluginHost?.onClaim(null);
           if (completed) return;
           this.emit({
             type: "extension_error",
@@ -3492,6 +3632,8 @@ export async function startRpcSession(
     const settingsManager = createSessionScopedSettingsManager(baseSettingsManager, sessionManager, {
       useStarterDefaults: !subagentResources,
     });
+    const eventBus = !restrictedWorkspace && !subagentResources && !chatOnly ? createEventBus() : undefined;
+    const webPluginHost = eventBus ? new WebPluginHost(eventBus) : undefined;
     const services = await createAgentSessionServices({
       cwd: runtimeCwd,
       agentDir,
@@ -3505,7 +3647,19 @@ export async function startRpcSession(
             noPromptTemplates: true,
             noThemes: true,
             noContextFiles: true,
-            extensionFactories: [createRelaySummaryPolicyExtension()],
+            extensionFactories: [
+              ...createProjectCommandShellExtensions({
+                cwd: runtimeCwd,
+                settings: settingsManager,
+                tools: subagentResources.loadExtensions ? ["bash", "powershell"] : subagentResources.tools,
+              }),
+              ...(subagentResources.mcp && !chatOnly ? createBuiltinMcpAndCodemodeExtensions({
+                includeMcp: true,
+                subagentTools: () => subagentResources.tools,
+              }) : []),
+              createRelaySummaryPolicyExtension(),
+            ],
+            extensionsOverride: (base) => preferUserProjectCommandExtensions(base),
             ...(chatOnly
               ? {
                   systemPrompt: " ",
@@ -3517,23 +3671,32 @@ export async function startRpcSession(
         : chatOnly
           ? { ...CHAT_ONLY_RESOURCE_LOADER_OPTIONS, extensionFactories: [createRelaySummaryPolicyExtension()] }
         : {
+            ...(eventBus ? { eventBus } : {}),
             systemPromptOverride: (basePrompt) => basePrompt
               ? rebrandMeteorAgentSystemPrompt(basePrompt)
               : basePrompt,
             extensionFactories: [
+              ...createBuiltinMcpAndCodemodeExtensions({
+                includeMcp: true,
+                isPlanMode: () => registry.get(sessionManager.getSessionId())?.getWorkMode().workMode === "plan",
+              }),
               createProjectCommandBashExtension({
                 cwd: sessionCwd,
                 settings: settingsManager,
+              }),
+              createProjectCommandPowerShellExtension({
+                cwd: sessionCwd,
               }),
               createSubagentExtension(
                 SUBAGENT_CONTROLLER.extensionRuntime,
                 () => listSubagentProfiles(sessionCwd),
               ),
               createMeteorAgentBrandExtension(),
+              ...(sideQuestion ? [createSideBlockedToolsExtension(SUBAGENT_CONTROL_TOOL_NAMES)] : []),
               AgentSessionWrapper.goalExtension(() => registry.get(sessionManager.getSessionId())),
               createRelaySummaryPolicyExtension(),
             ],
-            extensionsOverride: (base) => preferUserBashExtension(preferPiWebSubagentExtension(base)),
+            extensionsOverride: (base) => preferUserProjectCommandExtensions(preferPiWebSubagentExtension(base)),
           },
       ...(trustReloadOptions ? { resourceLoaderReloadOptions: trustReloadOptions } : {}),
     });
@@ -3602,7 +3765,9 @@ export async function startRpcSession(
       ...(!chatOnly && !subagentResources ? {
         customTools: [AgentSessionWrapper.userQuestionTool(() => registry.get(sessionManager.getSessionId()))],
       } : {}),
-      ...(subagentResources || sideQuestion ? { excludeTools: [...SUBAGENT_CONTROL_TOOL_NAMES] } : {}),
+      // Subagents unregister delegation tools; side questions keep the parent's
+      // declared tool prefix for prompt-cache reuse and block at execution time.
+      ...(subagentResources ? { excludeTools: [...SUBAGENT_CONTROL_TOOL_NAMES] } : {}),
     });
     const effectiveThinking = startupThinking && inner.model
       ? resolveThinkingLevelOption(startupThinking, getSupportedThinkingLevels(inner.model))
@@ -3643,6 +3808,7 @@ export async function startRpcSession(
       },
       suppressCompletionNotifications: Boolean(subagentResources),
       loadedSideQuestionImageAlias: inherited?.imageAlias,
+      webPluginHost,
     });
     if (!subagentResources && !chatOnly) {
       wrapper.setActiveToolSelection(selectedToolNames ?? inner.getActiveToolNames(), selectedToolNames === undefined);

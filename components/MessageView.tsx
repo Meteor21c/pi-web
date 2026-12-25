@@ -3,13 +3,24 @@
 import { memo, useState, useRef, useEffect, useMemo } from "react";
 import { MarkdownBody } from "./MarkdownBody";
 import { ImagePreview } from "./ImagePreview";
+import { PluginToolCard } from "./PluginToolCard";
+import { useWebCardHost } from "./web-card-context";
 import { ThinkingIcon } from "./ThinkingIcon";
 import { copyText } from "@/lib/clipboard";
 import { useI18n } from "@/hooks/useI18n";
+import { useFoldInPlace } from "@/hooks/useFoldInPlace";
 import { parseCompactionSummary } from "@/lib/compaction-summary";
-import { getAssistantErrorMessage, getUserMessageText, isEmptyThinkingBlock, isMalformedAssistantToolText, isRelayConnectTimeoutError, isTruncatedResponseError } from "@/lib/message-display";
+import { getAssistantErrorMessage, getUserMessageDisplay, isEmptyThinkingBlock, isMalformedAssistantToolText, isRelayConnectTimeoutError, isTruncatedResponseError } from "@/lib/message-display";
 import { parseUnifiedPatch, type SplitDiffCell } from "@/lib/patch";
 import { isEditToolName } from "@/lib/tool-names";
+import {
+  CODEMODE_TOOL_NAME,
+  codemodeCalls,
+  codemodeScript,
+  formatCodemodeCost,
+  formatCodemodeDuration,
+  stripCodemodeHeader,
+} from "@/lib/codemode-view";
 import { USER_QUESTION_TOOL, type UserQuestionResult } from "@/lib/user-questions";
 import { TurnWrittenFiles } from "./TurnWrittenFiles";
 import type { WrittenFile } from "@/lib/turn-written-files";
@@ -20,7 +31,11 @@ import { formatUsdPrecise } from "@/lib/currency-format";
 import { isRelayProviderId } from "@/lib/relay-config";
 import type { TurnRelayBilling } from "@/lib/turn-relay-billing";
 import { resolveLocalFileHref, resolveLocalFilePath } from "@/lib/file-links";
-import { getFileApiUrl } from "@/lib/file-paths";
+import { getFileApiUrl, getFileName } from "@/lib/file-paths";
+import { appendFileAttachmentPaths } from "@/lib/file-attachments";
+import { appendImageAttachmentPaths } from "@/lib/file-fuzzy";
+import { useFileContextMenu } from "@/hooks/useFileContextMenu";
+import { getFileIcon } from "./FileIcons";
 import type {
   AgentMessage,
   AgentUsage,
@@ -373,8 +388,9 @@ function UserMessageView({ message, animateIn, cwd, sessionId, onOpenFile, entry
   const [hovered, setHovered] = useState(false);
   const [copied, setCopied] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const openFileMenu = useFileContextMenu();
 
-  const content = getUserMessageText(message);
+  const { text: content, filePaths, imagePaths } = getUserMessageDisplay(message);
 
   const imageBlocks: ImageContent[] =
     typeof message.content === "string"
@@ -392,7 +408,9 @@ function UserMessageView({ message, animateIn, cwd, sessionId, onOpenFile, entry
 
   const time = formatTime(message.timestamp);
   const copyTarget = commandText ?? content;
-  const editTarget = commandText ? replaceUserMessageText(message, commandText) : message;
+  const editTarget = commandText ? replaceUserMessageText(message, appendFileAttachmentPaths(
+    appendImageAttachmentPaths(commandText, imagePaths.map((filePath) => ({ filePath }))), filePaths,
+  )) : message;
 
   const imageBlocksNode = imageBlocks.length > 0 && (
     <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: content ? 8 : 0 }}>
@@ -413,6 +431,8 @@ function UserMessageView({ message, animateIn, cwd, sessionId, onOpenFile, entry
             <img
               src={src}
               alt=""
+              loading="lazy"
+              decoding="async"
               style={{ maxWidth: 240, maxHeight: 240, borderRadius: 6, objectFit: "contain", display: "block", border: "1px solid rgba(59,130,246,0.15)" }}
             />
           </ImagePreview>
@@ -453,6 +473,26 @@ function UserMessageView({ message, animateIn, cwd, sessionId, onOpenFile, entry
             overflowY: "auto",
           }}
         >
+          {filePaths && (
+            <ul className={`flex list-none flex-wrap gap-1.5 p-0 ${content || imageBlocks.length > 0 ? "mb-2" : ""}`}>
+              {filePaths.map((filePath) => {
+                const filename = getFileName(filePath);
+                const label = <>
+                  <span aria-hidden="true" className="shrink-0">{getFileIcon(filename, 14)}</span>
+                  <span className="truncate">{filename}</span>
+                </>;
+                const classes = "inline-flex max-w-full items-center gap-1.5 rounded-md border border-border px-2 py-0.5 text-xs";
+                const preview = onOpenFile ? () => onOpenFile(filePath) : undefined;
+                return (
+                  <li key={filePath} className="max-w-full min-w-0" onContextMenu={(event) => openFileMenu(event, { filePath, sessionId, onPreview: preview })}>
+                    {preview ? (
+                      <button className={`${classes} hover:bg-bg-hover`} type="button" title={filename} onClick={preview}>{label}</button>
+                    ) : <span className={classes} title={filename}>{label}</span>}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
           {commandText ? (
             <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
               {imageBlocksNode}
@@ -1086,6 +1126,7 @@ export function ThinkingBlock({ block, duration, isStreaming = false, sessionId,
 }) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
+  const { ref: thinkingToggleRef, holdPlace: holdThinkingPlace } = useFoldInPlace<HTMLButtonElement>(expanded);
   const [content, setContent] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1130,10 +1171,15 @@ export function ThinkingBlock({ block, duration, isStreaming = false, sessionId,
       lineHeight: 1.5,
     }}>
       <button
+        ref={thinkingToggleRef}
         type="button"
         aria-expanded={expanded}
         title={t("chat.thinkingVisibilityHint")}
-        onClick={() => setExpanded((v) => !v)}
+        className={expanded ? "ui-sticky-collapse-header" : undefined}
+        onClick={() => {
+          if (expanded) holdThinkingPlace();
+          setExpanded((v) => !v);
+        }}
         style={{
           display: "flex",
           alignItems: "center",
@@ -1142,7 +1188,7 @@ export function ThinkingBlock({ block, duration, isStreaming = false, sessionId,
           minWidth: 0,
           minHeight: 26,
           padding: "2px 8px",
-          background: "transparent",
+          background: expanded ? "var(--bg)" : "transparent",
           border: "none",
           color: "var(--text-muted)",
           cursor: "pointer",
@@ -1249,13 +1295,38 @@ function UserQuestionSummary({ result }: { result?: ToolResultMessage }) {
 function ToolCallBlock({ block, result, onOpenSession, cwd, sessionId }: { block: ToolCallContent; result?: ToolResultMessage; onOpenSession?: (sessionId: string) => void; cwd?: string; sessionId?: string }) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
+  const [webCardFailed, setWebCardFailed] = useState(false);
+  const webCardHost = useWebCardHost();
+  const { ref: toolHeaderRef, holdPlace: holdToolPlace } = useFoldInPlace<HTMLDivElement>(expanded);
+
   if (block.toolName === USER_QUESTION_TOOL) return <UserQuestionSummary result={result} />;
   const isStreamingInput = block.rawInput !== undefined;
+  if (!webCardFailed && !isStreamingInput && webCardHost.cards.has(block.toolName)) {
+    const requestId = webCardHost.claimedToolCallId === block.toolCallId ? webCardHost.claimedRequestId : null;
+    return (
+      <PluginToolCard
+        block={block}
+        result={result}
+        sessionId={sessionId ?? webCardHost.sessionId}
+        cwd={cwd ?? webCardHost.cwd}
+        requestId={requestId}
+        onAnswer={webCardHost.onAnswer}
+        onFallBack={webCardHost.onFallBack}
+        onFailed={() => setWebCardFailed(true)}
+      />
+    );
+  }
+  const isCodemode = block.toolName === CODEMODE_TOOL_NAME;
+  const cmScript = isCodemode ? codemodeScript(block.input) : null;
+  const cmCalls = isCodemode ? codemodeCalls(result?.details) : { calls: [], omitted: 0 };
   const isEditTool = isEditToolName(block.toolName);
   const resultDiff = expanded && result && !result.isError ? getResultDiff(result) : null;
 
+  const resultContent = expanded && result
+    ? (isCodemode ? stripCodemodeHeader(result.content) : result.content)
+    : [];
   const resultText = expanded && result
-    ? result.content.filter((b): b is { type: "text"; text: string } => b.type === "text").map((b) => b.text).join("\n")
+    ? resultContent.filter((b): b is { type: "text"; text: string } => b.type === "text").map((b) => b.text).join("\n")
     : "";
   const deliveredImages = getDeliveredToolImages(result, block.toolName, cwd, sessionId);
   const resultImages = expanded && deliveredImages.length === 0
@@ -1280,16 +1351,28 @@ function ToolCallBlock({ block, result, onOpenSession, cwd, sessionId }: { block
       data-error={isError || undefined}
       style={{
         borderRadius: 7,
-        overflow: "hidden",
+        overflow: "clip",
         fontSize: 12,
       }}
     >
       {/* ── Tool call header ── */}
-      <div style={{ display: "flex", alignItems: "stretch", minWidth: 0 }}>
+      <div
+        ref={toolHeaderRef}
+        className={expanded ? "ui-sticky-collapse-header" : undefined}
+        style={{
+          display: "flex",
+          alignItems: "stretch",
+          minWidth: 0,
+          ...(expanded ? { background: "var(--bg-panel)" } : {}),
+        }}
+      >
         <button
           type="button"
           aria-expanded={expanded}
-          onClick={() => setExpanded((v) => !v)}
+          onClick={() => {
+            if (expanded) holdToolPlace();
+            setExpanded((v) => !v);
+          }}
           style={{
             display: "flex",
             alignItems: "center",
@@ -1320,8 +1403,48 @@ function ToolCallBlock({ block, result, onOpenSession, cwd, sessionId }: { block
         </button>
       </div>
 
-      {/* ── Expanded: input args ── */}
-      {expanded && (isStreamingInput || !isEditTool) && (
+      {/* ── Expanded: input args or codemode script + nested tool calls ── */}
+      {expanded && isCodemode && cmScript !== null && (
+        <div className="border-t border-border bg-bg-subtle">
+          {cmCalls.calls.length > 0 && (
+            <ul className="space-y-1 border-b border-border px-2.5 py-2 text-[11px]" aria-label="Code mode tool calls">
+              {cmCalls.omitted > 0 && (
+                <li className="text-text-dim">… {cmCalls.omitted} earlier calls</li>
+              )}
+              {cmCalls.calls.map((call, index) => (
+                <li key={call.id || `${call.name}-${index}`} className="flex flex-wrap items-center gap-1.5 font-mono">
+                  <span
+                    aria-hidden="true"
+                    className={`inline-block h-1.5 w-1.5 rounded-full ${
+                      call.status === "error" ? "bg-red-400" : call.status === "running" ? "bg-amber-400" : "bg-emerald-400"
+                    }`}
+                  />
+                  <span className="font-semibold text-text">{call.name}</span>
+                  {call.args && <span className="truncate text-text-dim">{call.args}</span>}
+                  {call.durationMs !== undefined && <span className="text-text-dim">{formatCodemodeDuration(call.durationMs)}</span>}
+                  {call.cost !== undefined && <span className="text-text-dim">{formatCodemodeCost(call.cost)}</span>}
+                  {call.error && <span className="text-red-400">{call.error}</span>}
+                </li>
+              ))}
+            </ul>
+          )}
+          <pre
+            style={{
+              margin: 0,
+              padding: "8px 10px",
+              color: "var(--text-muted)",
+              fontSize: "calc(12px + var(--chat-font-size-offset, 0px))",
+              lineHeight: 1.5,
+              overflow: "auto",
+              whiteSpace: "pre-wrap",
+              wordBreak: "break-word",
+            }}
+          >
+            {cmScript}
+          </pre>
+        </div>
+      )}
+      {expanded && !(isCodemode && cmScript !== null) && (isStreamingInput || !isEditTool) && (
         <pre
           style={{
             margin: 0,

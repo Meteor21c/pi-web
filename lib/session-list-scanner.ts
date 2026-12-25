@@ -9,6 +9,7 @@ import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { writePrivateFileAtomicSync } from "./atomic-file";
+import { splitFileAttachmentPaths } from "./file-attachments";
 import { readSideQuestionParent } from "./session-side-question";
 import { getSessionStorageRoot } from "./session-storage";
 
@@ -144,9 +145,10 @@ export async function scanSessionFileInfo(
 				continue;
 			if (message.role !== "user" && message.role !== "assistant") continue;
 
-			const textContent = extractTextContent(message);
+			if (firstMessage || message.role !== "user") continue;
+			const textContent = splitFileAttachmentPaths(extractTextContent(message)).text;
 			if (!textContent) continue;
-			if (!firstMessage && message.role === "user") firstMessage = textContent;
+			firstMessage = textContent;
 		}
 
 		if (!header) return null;

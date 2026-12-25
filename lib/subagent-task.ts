@@ -18,6 +18,51 @@ export function waitForSubagent<T>(completion: Promise<T>, signal?: AbortSignal)
   });
 }
 
+export type WaitWithTimeoutResult<T> =
+  | { timedOut: false; value: T }
+  | { timedOut: true };
+
+/** Wait for a subagent promise with an optional timeout and AbortSignal; timeout resolves cleanly without aborting the child. */
+export function waitWithTimeout<T>(
+  completion: Promise<T>,
+  options: { signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<WaitWithTimeoutResult<T>> {
+  const { signal, timeoutMs } = options;
+  if (signal?.aborted) return Promise.reject(signal.reason);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cleanup = () => {
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      cleanup();
+      reject(signal!.reason);
+    };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    if (timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        cleanup();
+        resolve({ timedOut: true });
+      }, Math.min(timeoutMs, 2_147_483_647));
+      timer.unref?.();
+    }
+    void completion.then((value) => {
+      if (settled) return;
+      cleanup();
+      resolve({ timedOut: false, value });
+    }, (error) => {
+      if (settled) return;
+      cleanup();
+      reject(error);
+    });
+  });
+}
+
 function resultKey(sessionId: string, parentToolCallId: string): string {
   return `${sessionId}:${parentToolCallId}`;
 }

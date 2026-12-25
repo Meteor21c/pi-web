@@ -22,7 +22,7 @@ const canonicalProviders = new Set(["openai", "openai-codex", "anthropic", "goog
 let exactModels: Map<string, BuiltinModel[]> | undefined;
 
 function canonicalModelId(id: string): string {
-  return id.trim().toLowerCase().replace(/^claude-fable-5\.1$/, "claude-fable-5-1");
+  return id.trim().toLowerCase().replace(/^claude-fable-5\.([12])$/, "claude-fable-5-$1");
 }
 
 function exactBuiltinModels(id: string): BuiltinModel[] {
@@ -40,11 +40,14 @@ function exactBuiltinModels(id: string): BuiltinModel[] {
   return exactModels.get(id.trim().toLowerCase()) ?? [];
 }
 
+export function canonicalAnthropicModel(id: string): Model<"anthropic-messages"> | undefined {
+  return exactBuiltinModels(canonicalModelId(id)).find((model): model is Model<"anthropic-messages"> =>
+    model.provider === "anthropic" && model.api === "anthropic-messages");
+}
+
 /** Keep the Anthropic thinking format without inheriting direct-provider features. */
 export function canonicalAnthropicThinkingCompat(id: string): { forceAdaptiveThinking: true } | undefined {
-  const native = exactBuiltinModels(canonicalModelId(id)).find((model) =>
-    model.provider === "anthropic" && model.api === "anthropic-messages");
-  return (native as Model<"anthropic-messages"> | undefined)?.compat?.forceAdaptiveThinking === true
+  return canonicalAnthropicModel(id)?.compat?.forceAdaptiveThinking === true
     ? { forceAdaptiveThinking: true } : undefined;
 }
 

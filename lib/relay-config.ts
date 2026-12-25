@@ -22,6 +22,14 @@ export function getRelayBaseUrl(): string {
   return (process.env.METEOR21C_BASE_URL ?? DEFAULT_RELAY_BASE_URL).replace(/\/+$/, "");
 }
 
+/** Also recognize a manually named provider using the exact relay root or its /v1 endpoint. */
+export function isRelayModelEndpoint(provider: string, baseUrl: string): boolean {
+  if (isRelayProviderId(provider)) return true;
+  const root = getRelayBaseUrl();
+  const endpoint = baseUrl?.replace(/\/+$/, "");
+  return Boolean(root) && (endpoint === root || endpoint === `${root}/v1`);
+}
+
 /** OpenAI Responses 通道 baseUrl（带 /v1，OpenAI SDK 拼 /responses）。 */
 export function getRelayResponsesBaseUrl(base = getRelayBaseUrl()): string {
   return `${base}/v1`;

@@ -12,7 +12,7 @@ import type { SessionEntry, SubagentSessionStatus } from "./types";
 export const SUBAGENT_META_TYPE = "pi-web:subagent";
 export const SUBAGENT_STATUS_TYPE = "pi-web:subagent-status";
 export const SUBAGENT_RESULT_TYPE = "pi-web:subagent-result";
-export const SUBAGENT_CONTROL_TOOL_NAMES = ["Agent", "get_subagent_result", "steer_subagent"] as const;
+export const SUBAGENT_CONTROL_TOOL_NAMES = ["Agent", "get_subagent_result", "steer_subagent", "stop_subagent"] as const;
 
 export type SubagentStatus = SubagentSessionStatus;
 export type SubagentScope = "builtin" | "global" | "workspace" | "project";
@@ -27,6 +27,7 @@ export interface SubagentProfile {
   extensionTools?: string[];
   loadSkills: boolean;
   loadExtensions: boolean;
+  mcp?: boolean;
   model?: string;
   thinking?: ThinkingLevel;
   maxTurns?: number;
@@ -62,6 +63,7 @@ export interface SubagentResourceSnapshot {
   tools: string[];
   loadSkills: boolean;
   loadExtensions: boolean;
+  mcp?: boolean;
   exactSystemPrompt?: string;
 }
 
@@ -70,6 +72,7 @@ export interface SubagentSessionResources {
   tools: string[];
   loadSkills: boolean;
   loadExtensions: boolean;
+  mcp?: boolean;
   exactSystemPrompt?: string;
 }
 
@@ -126,6 +129,7 @@ const MANAGED_FRONTMATTER_KEYS = new Set([
   "tools",
   "load_skills",
   "load_extensions",
+  "mcp",
   "enabled",
   "inherit_context",
   "run_in_background",
@@ -203,6 +207,15 @@ function booleanValue(value: unknown, fallback: boolean): boolean {
 function resourceBoolean(value: unknown, fallback: boolean): boolean {
   if (typeof value === "boolean") return value;
   return Array.isArray(value) || typeof value === "string" ? true : fallback;
+}
+
+function parseMcpFlag(value: unknown): boolean {
+  if (value === true) return true;
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    return normalized === "on" || normalized === "true";
+  }
+  return false;
 }
 
 function stringList(value: unknown): string[] {
@@ -299,6 +312,7 @@ function parseProfileFile(filePath: string, scope: SubagentScope): SubagentProfi
       ...(extensionTools.length > 0 ? { extensionTools } : {}),
       loadSkills: resourceBoolean(data?.load_skills ?? data?.skills, false),
       loadExtensions: resourceBoolean(data?.load_extensions ?? data?.extensions, extensionTools.length > 0),
+      ...(parseMcpFlag(data?.mcp) ? { mcp: true } : {}),
       ...(stringValue(data?.model) ? { model: stringValue(data?.model) } : {}),
       ...(thinkingValue && THINKING_LEVELS.has(thinkingValue) ? { thinking: thinkingValue } : {}),
       ...(maxTurnsValue && maxTurnsValue > 0 ? { maxTurns: maxTurnsValue } : {}),
@@ -417,6 +431,7 @@ export function saveSubagentProfile(
   const model = profile.model?.trim() || undefined;
   const loadSkills = profile.loadSkills === true;
   const loadExtensions = profile.loadExtensions === true;
+  const mcp = profile.mcp === true;
   const promptMode = profile.promptMode === "replace" ? "replace" : "append";
   const dir = assertWritableProfileDirectory(cwd, scope);
   mkdirSync(dir, { recursive: true });
@@ -438,6 +453,7 @@ export function saveSubagentProfile(
   };
   syncFlagAlias(managed, "skills", stored.skills, loadSkills);
   syncFlagAlias(managed, "extensions", stored.extensions, loadExtensions);
+  if (mcp) managed.mcp = "on";
   if (model) managed.model = model;
   if (profile.thinking) managed.thinking = profile.thinking;
   if (maxTurns) managed.max_turns = maxTurns;
@@ -461,6 +477,7 @@ export function saveSubagentProfile(
     ...(extensionTools.length > 0 ? { extensionTools } : {}),
     loadSkills,
     loadExtensions,
+    ...(mcp ? { mcp: true } : { mcp: undefined }),
     ...(model ? { model } : { model: undefined }),
     ...(maxTurns ? { maxTurns } : { maxTurns: undefined }),
     promptMode,
@@ -513,6 +530,7 @@ export function readSubagentSessionResources(
   const snapshot = data.resourceSnapshot;
   const loadSkills = isRecord(snapshot) && snapshot.loadSkills === true;
   const loadExtensions = isRecord(snapshot) && snapshot.loadExtensions === true;
+  const mcp = isRecord(snapshot) && snapshot.mcp === true;
   if (
     isRecord(snapshot)
     && snapshot.version === 1
@@ -523,7 +541,7 @@ export function readSubagentSessionResources(
       typeof item === "string"
       && item.length > 0
       && !SUBAGENT_CONTROL_TOOLS.has(item)
-      && (BUILTIN_TOOLS.has(item) || loadExtensions)
+      && (BUILTIN_TOOLS.has(item) || loadExtensions || mcp)
     )
   ) {
     return {
@@ -531,6 +549,7 @@ export function readSubagentSessionResources(
       tools: [...new Set(snapshot.tools)],
       loadSkills,
       loadExtensions,
+      ...(mcp ? { mcp: true } : {}),
       ...(typeof snapshot.exactSystemPrompt === "string" ? { exactSystemPrompt: snapshot.exactSystemPrompt } : {}),
     };
   }

@@ -1211,7 +1211,7 @@ pre, code {
   margin: 6px 0;
   border: 1px solid var(--border);
   border-radius: 7px;
-  overflow: hidden;
+  overflow: clip;
   background: var(--bg);
   box-shadow: 0 1px 0 color-mix(in srgb, var(--border) 42%, transparent);
 }
@@ -1221,6 +1221,9 @@ pre, code {
   box-shadow: none;
 }
 .markdown-code-header {
+  position: sticky;
+  top: 0;
+  z-index: 2;
   padding: 5px 10px;
   background: var(--bg-panel);
   border-bottom: 1px solid var(--border);
@@ -1290,6 +1293,104 @@ pre, code {
 }
 .markdown-code-toggle svg.is-expanded {
   transform: rotate(180deg);
+}
+.markdown-code-lang-button {
+  border: none;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font: inherit;
+  color: inherit;
+}
+.markdown-code-lang-button:hover .markdown-code-lang {
+  color: var(--text);
+}
+.markdown-diff-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+.markdown-diff-stat-add {
+  color: #22c55e;
+}
+.markdown-diff-stat-del {
+  color: #ef4444;
+}
+.markdown-diff-body {
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: calc(12px + var(--chat-font-size-offset, 0px));
+  line-height: 1.55;
+  background: color-mix(in srgb, var(--bg) 94%, var(--bg-panel));
+}
+.markdown-diff-file-header {
+  padding: 4px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  background: var(--bg-panel);
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+.markdown-diff-file:first-child .markdown-diff-file-header {
+  border-top: 0;
+}
+.markdown-diff-hunk {
+  padding: 3px 10px;
+  font-size: 11px;
+  color: var(--text-dim);
+  background: color-mix(in srgb, var(--bg-panel) 82%, transparent);
+  border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+}
+.markdown-diff-line {
+  display: flex;
+  min-width: max-content;
+  width: 100%;
+  padding-right: 12px;
+}
+.markdown-diff-line.is-added {
+  background: rgba(34, 197, 94, 0.12);
+}
+.markdown-diff-line.is-removed {
+  background: rgba(239, 68, 68, 0.13);
+}
+.markdown-diff-lineno {
+  width: 38px;
+  padding: 0 6px;
+  text-align: right;
+  color: var(--text-dim);
+  user-select: none;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+.markdown-diff-sign {
+  width: 16px;
+  text-align: center;
+  user-select: none;
+  flex-shrink: 0;
+  font-weight: 600;
+}
+.markdown-diff-line.is-added .markdown-diff-sign {
+  color: #22c55e;
+}
+.markdown-diff-line.is-removed .markdown-diff-sign {
+  color: #ef4444;
+}
+.markdown-diff-code {
+  white-space: pre;
+  color: var(--text);
+}
+.ui-sticky-collapse-header {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--bg);
 }
 
 .mermaid-block {
@@ -1884,26 +1985,6 @@ span.linenumber {
 /* Prism's markdown table tokens collide with Tailwind's display utility. */
 span.token.table {
   display: inline;
-}
-
-@keyframes drop-zone-in {
-  from { opacity: 0; transform: scale(0.97); }
-  to   { opacity: 1; transform: scale(1); }
-}
-
-@keyframes drop-icon-float {
-  0%, 100% { transform: translateY(0px); }
-  50%       { transform: translateY(-6px); }
-}
-
-@keyframes drop-ring-pulse {
-  0%, 100% { opacity: 0.5; transform: scale(1); }
-  50%       { opacity: 1;   transform: scale(1.06); }
-}
-
-@keyframes drop-ripple {
-  0%   { transform: scale(0); opacity: 0.6; }
-  100% { transform: scale(1); opacity: 0; }
 }
 
 @keyframes blink {

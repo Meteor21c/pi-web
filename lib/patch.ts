@@ -35,6 +35,9 @@ export function parseUnifiedPatch(text: string): SplitDiffFile[] | null {
   let hunkNewRemaining = 0;
   let removed: PendingChangeLine[] = [];
   let added: PendingChangeLine[] = [];
+  // Track files that included at least one `@@` hunk header; headerless diffs
+  // have no known line numbers and must not fabricate 0/1/2.
+  const numbered = new Set<SplitDiffFile>();
 
   const emptyCell = (): SplitDiffCell => ({ lineNo: null, text: "", type: "empty" });
   const flushChanges = () => {
@@ -64,13 +67,13 @@ export function parseUnifiedPatch(text: string): SplitDiffFile[] | null {
     if (!insideHunk) {
       if (line.startsWith("--- ")) {
         flushChanges();
-        pendingOldPath = cleanPatchPath(line.slice(4));
+        pendingOldPath = cleanPatchPath(line.slice(4), "a/");
         continue;
       }
 
       if (line.startsWith("+++ ")) {
         flushChanges();
-        current = { oldPath: pendingOldPath, newPath: cleanPatchPath(line.slice(4)), rows: [] };
+        current = { oldPath: pendingOldPath, newPath: cleanPatchPath(line.slice(4), "b/"), rows: [] };
         files.push(current);
         continue;
       }
@@ -83,6 +86,7 @@ export function parseUnifiedPatch(text: string): SplitDiffFile[] | null {
         files.push(current);
       }
       flushChanges();
+      numbered.add(current);
       oldLineNo = Number(hunk[1]);
       newLineNo = Number(hunk[3]);
       hunkOldRemaining = hunk[2] === undefined ? 1 : Number(hunk[2]);
@@ -125,10 +129,34 @@ export function parseUnifiedPatch(text: string): SplitDiffFile[] | null {
 
   flushChanges();
 
+  for (const file of files) {
+    if (numbered.has(file)) continue;
+    for (const row of file.rows) {
+      if (row.type !== "line") continue;
+      row.left.lineNo = null;
+      row.right.lineNo = null;
+    }
+  }
+
   const parsed = files.filter((file) => file.rows.some((row) => row.type === "line"));
   return parsed.length > 0 ? parsed : null;
 }
 
-function cleanPatchPath(path: string): string {
-  return path.split("\t")[0].trim();
+function cleanPatchPath(path: string, gitPrefix: "a/" | "b/"): string | undefined {
+  const cleaned = path.split("\t")[0].trim();
+  if (cleaned === "/dev/null") return undefined;
+  return cleaned.startsWith(gitPrefix) ? cleaned.slice(gitPrefix.length) : cleaned;
+}
+
+export function countPatchChanges(files: readonly SplitDiffFile[]): { added: number; removed: number } {
+  let added = 0;
+  let removed = 0;
+  for (const file of files) {
+    for (const row of file.rows) {
+      if (row.type !== "line") continue;
+      if (row.left.type === "removed") removed += 1;
+      if (row.right.type === "added") added += 1;
+    }
+  }
+  return { added, removed };
 }

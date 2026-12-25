@@ -130,7 +130,7 @@ cp "$desktop_dir/windows/tools/"{package.json,package-lock.json} "$stage/tools/"
 cp "$desktop_dir/windows/brand-exe.mjs" "$stage/tools/"
 "$node_bin" "$stage/tools/brand-exe.mjs" "$app/electron.exe" "$icon" "$app/MeteorAgent Beta.exe" "$agent_version"
 mv "$app/electron.exe" "$stage/electron.exe"
-cp "$desktop_dir/"{main,preload,server,session-storage,update-apply,update-manager,update-manifest,update-patch}.cjs \
+cp "$desktop_dir/"{main,preload,server,session-storage,shell-env,desktop-settings,update-apply,update-manager,update-manifest,update-patch}.cjs \
   "$desktop_dir/assets/magent-desktop.png" "$resources/app/"
 python3 - "$resources/app/package.json" "$agent_version" <<'PY'
 import json

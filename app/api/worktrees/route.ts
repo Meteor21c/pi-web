@@ -36,10 +36,11 @@ export async function GET(req: Request) {
     } catch {
       isGit = false;
     }
-    // Every listed path is a git-verified worktree of this project; allow the
-    // file explorer to browse them even before they have any session (the
-    // in-memory allowlist from addWorktree does not survive server restarts).
-    for (const w of worktrees) allowFileRoot(w.path);
+    // Only widen allowed roots when cwd is itself a checkout top-level; a repo
+    // subdirectory must not expose the enclosing repository or sibling worktrees.
+    if (project.isTopLevel && currentWorktreePath !== null) {
+      for (const w of worktrees) allowFileRoot(w.path);
+    }
     return NextResponse.json({
       projectRoot: project.projectRoot,
       projectKey: projectIdentityKey(project.projectRoot),
@@ -68,6 +69,10 @@ export async function POST(req: Request) {
     if (!existsSync(body.cwd)) {
       return NextResponse.json({ error: `Directory does not exist: ${body.cwd}` }, { status: 400 });
     }
+    const project = await resolveProject(body.cwd);
+    if (!project.isTopLevel) {
+      return NextResponse.json({ error: "Worktrees can only be created from a repository or worktree root" }, { status: 403 });
+    }
 
     const result = await addWorktree(body.cwd, body.branch);
     return NextResponse.json(result);
@@ -89,6 +94,10 @@ export async function DELETE(req: Request) {
     }
     const denied = await checkCwdAllowed(body.cwd);
     if (denied) return denied;
+    const project = await resolveProject(body.cwd);
+    if (!project.isTopLevel) {
+      return NextResponse.json({ error: "Worktrees can only be removed from a repository or worktree root" }, { status: 403 });
+    }
 
     await removeWorktree(body.cwd, body.path, body.force === true);
     return NextResponse.json({ success: true });

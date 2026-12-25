@@ -11,11 +11,12 @@ import styles from "./SidebarAccountMenu.module.css";
 
 const MENU_SECTIONS: Array<{
   id: SettingsSection;
-  labelKey: "settings.general" | "common.models" | "common.skills" | "common.agents" | "common.plugins" | "presets.title";
+  labelKey: "settings.general" | "common.models" | "common.mcp" | "common.skills" | "common.agents" | "common.plugins" | "presets.title";
   requiresProject: boolean;
 }> = [
   { id: "general", labelKey: "settings.general", requiresProject: false },
   { id: "models", labelKey: "common.models", requiresProject: false },
+  { id: "mcp", labelKey: "common.mcp", requiresProject: false },
   { id: "skills", labelKey: "common.skills", requiresProject: true },
   { id: "agents", labelKey: "common.agents", requiresProject: true },
   { id: "plugins", labelKey: "common.plugins", requiresProject: true },

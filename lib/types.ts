@@ -206,6 +206,9 @@ export type ExtensionUiRequest =
       method: "custom";
       lines: string[];
       closed?: boolean;
+      webCard?:
+        | { kind: "tool"; toolCallId: string }
+        | { kind: "command"; placement: "float" | "panel"; props?: unknown };
     };
 
 export type BlockingExtensionUiRequest = Extract<
@@ -215,6 +218,7 @@ export type BlockingExtensionUiRequest = Extract<
 
 export type ExtensionUiAnswer =
   | { value: string }
+  | { customValue: unknown }
   | { answers: UserQuestionChoice[] }
   | { confirmed: boolean; rememberForRun?: true }
   | { cancelled: true };

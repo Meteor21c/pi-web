@@ -9,6 +9,12 @@ import {
   type ModelRuntime,
 } from "@earendil-works/pi-coding-agent";
 import type { AgentSessionLike } from "./pi-types";
+import {
+  createProjectCommandShellExtensions,
+  isProjectCommandExtensionPath,
+  preferUserProjectCommandExtensions,
+} from "./project-command-env";
+import { createBuiltinMcpAndCodemodeExtensions } from "./mcp-runtime";
 import { createRelaySummaryPolicyExtension } from "./relay-responses";
 import { persistPreparedSession } from "./session-reader";
 import { createSessionStorageDirectory } from "./session-storage";
@@ -45,7 +51,7 @@ import { createSessionScopedSettingsManager } from "./plugin-activation";
 import { resolveShellTools } from "./powershell-settings";
 import { isBuiltInSubagentsEnabled, readSubagentSettings } from "./subagent-settings";
 import { MAX_SUBAGENT_MAX_CONCURRENT, type SubagentMode } from "./subagent-mode";
-import { waitForSubagent, type SubagentTask } from "./subagent-task";
+import { waitWithTimeout, type SubagentTask } from "./subagent-task";
 import { SubagentQueue } from "./subagent-queue";
 import { registerSessionLivenessProvider } from "./session-liveness";
 import { addWorktree, removeWorktree } from "./worktree";
@@ -93,9 +99,69 @@ type StoredSubagentExecution = {
 declare global {
   var __piSubagentRuns: Map<string, StoredSubagentExecution> | undefined;
   var __piSubagentQueue: SubagentQueue<SubagentRunInfo> | undefined;
+  var __piSubagentConsumedResults: Set<string> | undefined;
 }
 const SUBAGENT_CONTEXT_LIMIT = 50_000;
+const PARENT_IDLE_POLL_MS = 100;
+const PARENT_NOTIFICATION_TYPE = "pi-web:subagent-notification";
 const THINKING_LEVELS = new Set<ThinkingLevel>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+
+function getConsumedResults(): Set<string> {
+  if (!globalThis.__piSubagentConsumedResults) globalThis.__piSubagentConsumedResults = new Set();
+  return globalThis.__piSubagentConsumedResults;
+}
+
+function consumedKey(run: Pick<SubagentRunInfo, "sessionId" | "completedAt">): string {
+  return `${run.sessionId}:${run.completedAt ?? ""}`;
+}
+
+function markResultConsumed(run: SubagentRunInfo): void {
+  if (!run.completedAt) return;
+  const set = getConsumedResults();
+  if (set.size > 512) set.clear();
+  set.add(consumedKey(run));
+}
+
+function takeResultConsumed(run: SubagentRunInfo): boolean {
+  if (!run.completedAt) return false;
+  return getConsumedResults().delete(consumedKey(run));
+}
+
+function parentNotificationMessage(run: SubagentRunInfo) {
+  return {
+    customType: PARENT_NOTIFICATION_TYPE,
+    content: subagentFinalText(run),
+    display: true,
+    details: subagentToolDetails(run),
+  };
+}
+
+function isParentNotificationFor(message: unknown, run: SubagentRunInfo): boolean {
+  const candidate = message as {
+    role?: unknown;
+    customType?: unknown;
+    details?: { sessionId?: unknown; completedAt?: unknown };
+  } | undefined;
+  return candidate?.role === "custom"
+    && candidate.customType === PARENT_NOTIFICATION_TYPE
+    && candidate.details?.sessionId === run.sessionId
+    && candidate.details?.completedAt === run.completedAt;
+}
+
+/** Split an optional `:thinkingLevel` suffix from `provider/modelId:level` while preserving model tags like `qwen3:latest`. */
+export function parseSubagentModelSpec(value: string | undefined): { model?: string; thinking?: ThinkingLevel } {
+  const trimmed = value?.trim();
+  if (!trimmed) return {};
+  const lastColon = trimmed.lastIndexOf(":");
+  if (lastColon > 0) {
+    const suffix = trimmed.slice(lastColon + 1).toLowerCase() as ThinkingLevel;
+    if (THINKING_LEVELS.has(suffix)) {
+      const base = trimmed.slice(0, lastColon).trim();
+      if (base) return { model: base, thinking: suffix };
+    }
+  }
+  return { model: trimmed };
+}
 
 function getSubagentRuns(): Map<string, StoredSubagentExecution> {
   if (!globalThis.__piSubagentRuns) globalThis.__piSubagentRuns = new Map();
@@ -143,11 +209,29 @@ function parseSubagentModel(runtime: ModelRuntime, value: string | undefined) {
   throw new Error(`Subagent model is ambiguous; use provider/modelId: ${requested}`);
 }
 
+/** Keep the most recent parent messages within the subagent context budget. */
+export function serializeRecentParentContext(messages: readonly unknown[], limit = SUBAGENT_CONTEXT_LIMIT): string {
+  const serialized = JSON.stringify(messages);
+  if (serialized.length <= limit) return serialized;
+  const kept: unknown[] = [];
+  let bytes = 2; // "[]"
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const item = JSON.stringify(messages[index]);
+    const cost = item.length + (kept.length > 0 ? 1 : 0);
+    if (bytes + cost > limit) break;
+    kept.push(messages[index]);
+    bytes += cost;
+  }
+  if (kept.length > 0) {
+    kept.reverse();
+    return `[Earlier parent context truncated]\n${JSON.stringify(kept)}`;
+  }
+  return `[Earlier parent context truncated]\n${serialized.slice(-limit)}`;
+}
+
 function parentContextText(parent: HostSession): string {
   const messages = parent.inner.sessionManager.buildSessionContext().messages;
-  const serialized = JSON.stringify(messages);
-  if (serialized.length <= SUBAGENT_CONTEXT_LIMIT) return serialized;
-  return `${serialized.slice(0, SUBAGENT_CONTEXT_LIMIT)}\n[Parent context truncated]`;
+  return serializeRecentParentContext(messages, SUBAGENT_CONTEXT_LIMIT);
 }
 
 async function cleanupWorktree(
@@ -249,7 +333,8 @@ export function createSubagentController(
         throw new Error("max_turns must be a non-negative number");
       }
       const turnLimit = maxTurns && maxTurns > 0 ? Math.floor(maxTurns) : undefined;
-      const thinking = request.thinking ?? profile.thinking ?? parent.inner.agent.state?.thinkingLevel;
+      const modelSpec = parseSubagentModelSpec(request.model ?? profile.model);
+      const thinking = request.thinking ?? modelSpec.thinking ?? profile.thinking ?? parent.inner.agent.state?.thinkingLevel;
       if (thinking && !THINKING_LEVELS.has(thinking as ThinkingLevel)) {
         throw new Error(`Invalid subagent thinking level: ${thinking}`);
       }
@@ -276,6 +361,20 @@ export function createSubagentController(
       });
       const { chatOnly, appendSystemPrompt, delegatedTask } = promptPlan;
       if (!chatOnly) initTheme();
+      const shellExtensions = chatOnly
+        ? []
+        : createProjectCommandShellExtensions({
+            cwd: childCwd,
+            settings: settingsManager,
+            // Extension tools are discovered only after the loader runs. Either
+            // shell name can then resolve to the other built-in, so prepare both
+            // inactive adapters; only activeTools below grants shell access.
+            tools: loadExtensions
+              ? ["bash", "powershell"]
+              : resolveShellTools(profileTools, settingsManager.getDefaultTools()),
+          });
+      const mcpEnabled = profile.mcp === true && !chatOnly;
+      const resolvedSubagentTools: string[] = [];
       const services = await createAgentSessionServices({
         cwd: childCwd,
         agentDir,
@@ -287,7 +386,15 @@ export function createSubagentController(
           noPromptTemplates: true,
           noThemes: true,
           noContextFiles: true,
-          extensionFactories: [createRelaySummaryPolicyExtension()],
+          extensionFactories: [
+            ...shellExtensions,
+            ...(mcpEnabled ? createBuiltinMcpAndCodemodeExtensions({
+              includeMcp: true,
+              subagentTools: () => resolvedSubagentTools,
+            }) : []),
+            createRelaySummaryPolicyExtension(),
+          ],
+          extensionsOverride: (base) => preferUserProjectCommandExtensions(base),
           ...(chatOnly || promptPlan.exactSystemPrompt !== undefined
             ? {
                 systemPrompt: " ",
@@ -296,20 +403,23 @@ export function createSubagentController(
             : {}),
           appendSystemPrompt,
         },
-        ...((loadExtensions || loadSkills)
+        ...((loadExtensions || loadSkills || mcpEnabled)
           ? { resourceLoaderReloadOptions: projectTrustReloadOptions(childCwd, agentDir) }
           : {}),
       });
 
+      const userExtensions = services.resourceLoader.getExtensions().extensions
+        .filter((extension) => !isProjectCommandExtensionPath(extension.path) && !extension.path.startsWith("<inline:builtin:") && !extension.path.startsWith("<inline:pi-web-"));
       const extensionToolNames = loadExtensions
         ? profile.extensionTools?.length
-          ? selectSubagentExtensionTools(services.resourceLoader.getExtensions().extensions, profile.extensionTools)
-          : services.resourceLoader.getExtensions().extensions.flatMap((extension) => [...extension.tools.keys()])
+          ? selectSubagentExtensionTools(userExtensions, profile.extensionTools)
+          : userExtensions.flatMap((extension) => [...extension.tools.keys()])
         : [];
       const activeTools = resolveShellTools(
         withSubagentExtensionTools(profileTools, extensionToolNames.filter(parentAllowsTool)),
         settingsManager.getDefaultTools(),
       );
+      resolvedSubagentTools.push(...activeTools);
 
       const storageCwd = isolatedWorktree ? childCwd : parent.cwd;
       const sessionManager = SessionManager.create(storageCwd, createSessionStorageDirectory(storageCwd), { parentSession: parent.sessionFile });
@@ -330,6 +440,7 @@ export function createSubagentController(
           tools: [...activeTools],
           loadSkills,
           loadExtensions,
+          ...(profile.mcp ? { mcp: true } : {}),
         ...(promptPlan.exactSystemPrompt !== undefined ? { exactSystemPrompt: promptPlan.exactSystemPrompt } : {}),
         },
         ...(isolatedWorktree ? { worktreePath: isolatedWorktree.path, worktreeBranch: isolatedWorktree.branch } : {}),
@@ -339,7 +450,7 @@ export function createSubagentController(
       sessionManager.appendCustomEntry(SUBAGENT_META_TYPE, metadata);
       sessionManager.appendSessionInfo(metadata.description);
 
-      const requestedModel = parseSubagentModel(parentModelRuntime, request.model ?? profile.model);
+      const requestedModel = parseSubagentModel(parentModelRuntime, modelSpec.model);
       const parentModel = parent.inner.model as ReturnType<ModelRuntime["getModel"]>;
       const { session: inner } = await createAgentSessionFromServices({
         services,
@@ -662,11 +773,18 @@ export function createSubagentController(
     return readSubagentRun(manager.getEntries() as unknown as SessionEntry[], sessionId, sessionPath);
   }
 
-  async function getForParent(sessionId: string, parentSessionId?: string, wait?: { signal?: AbortSignal }): Promise<SubagentRunInfo | null> {
+  async function getForParent(
+    sessionId: string,
+    parentSessionId?: string,
+    wait?: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<SubagentRunInfo | null> {
     const stored = getSubagentRuns().get(sessionId);
     const run = stored?.run ?? await get(sessionId);
     if (parentSessionId !== undefined && run?.parentSessionId !== parentSessionId) return null;
-    if (wait && stored) return waitForSubagent(stored.completion, wait.signal);
+    if (wait && stored) {
+      const awaited = await waitWithTimeout(stored.completion, wait);
+      return awaited.timedOut ? stored.run : awaited.value;
+    }
     return run;
   }
 
@@ -680,7 +798,40 @@ export function createSubagentController(
     await wrapper.inner.steer(message.trim());
   }
 
+  function steerIntoRun(parent: HostSession, run: SubagentRunInfo): Promise<"delivered" | "consumed" | "idle"> {
+    if (typeof parent.inner.subscribe !== "function") return Promise.resolve("idle");
+    return new Promise((resolve) => {
+      let settled = false;
+      let steered = false;
+      const finish = (outcome: "delivered" | "consumed" | "idle") => {
+        if (settled) return;
+        settled = true;
+        clearInterval(idleCheck);
+        queueMicrotask(unsubscribe);
+        resolve(outcome);
+      };
+      const unsubscribe = parent.inner.subscribe((event) => {
+        if (settled) return;
+        if (event.type === "message_end" && isParentNotificationFor(event.message, run)) return finish("delivered");
+        if (event.type !== "turn_end" || steered) return;
+        if (takeResultConsumed(run)) return finish("consumed");
+        const turnMessage = (event as { message?: { stopReason?: unknown } }).message;
+        if (turnMessage?.stopReason === "error" || turnMessage?.stopReason === "aborted") return;
+        steered = true;
+        void parent.inner.sendCustomMessage(parentNotificationMessage(run), { deliverAs: "steer" }).catch((error) => {
+          steered = false;
+          console.error("[meteoragent] failed to steer subagent completion:", error instanceof Error ? error.message : error);
+        });
+      });
+      const idleCheck = setInterval(() => {
+        if (!parent.isAlive() || !parent.isRunning()) finish("idle");
+      }, PARENT_IDLE_POLL_MS);
+      idleCheck.unref?.();
+    });
+  }
+
   async function notifyParent(run: SubagentRunInfo): Promise<void> {
+    if (takeResultConsumed(run)) return;
     let parent = dependencies.getSession(run.parentSessionId);
     if (!parent?.isAlive()) {
       const sessionFile = await dependencies.resolveSessionPath(run.parentSessionId);
@@ -689,12 +840,13 @@ export function createSubagentController(
     }
     await parent.waitUntilReady();
     if (!parent.isAlive()) throw new Error(`Parent session is no longer available: ${run.parentSessionId}`);
-    await parent.inner.sendCustomMessage({
-      customType: "pi-web:subagent-notification",
-      content: subagentFinalText(run),
-      display: true,
-      details: subagentToolDetails(run),
-    }, { deliverAs: "followUp", triggerTurn: true });
+    if (parent.isRunning()) {
+      const outcome = await steerIntoRun(parent, run);
+      if (outcome === "consumed" || outcome === "delivered") return;
+    }
+    if (takeResultConsumed(run)) return;
+    if (!parent.isAlive()) throw new Error(`Parent session is no longer available: ${run.parentSessionId}`);
+    await parent.inner.sendCustomMessage(parentNotificationMessage(run), { deliverAs: "followUp", triggerTurn: true });
   }
 
   async function abort(sessionId: string): Promise<void> {
@@ -710,8 +862,25 @@ export function createSubagentController(
     await wrapper.inner.abort();
   }
 
+  async function stop(sessionId: string, parentSessionId?: string): Promise<SubagentRunInfo> {
+    const existing = await getForParent(sessionId, parentSessionId);
+    if (!existing) throw new Error(`Subagent not found: ${sessionId}`);
+    if (!isActiveSubagentStatus(existing.status)) return existing;
+    const stored = getSubagentRuns().get(sessionId);
+    await abort(sessionId);
+    if (stored) {
+      const awaited = await waitWithTimeout(stored.completion, { timeoutMs: 3000 });
+      if (!awaited.timedOut) {
+        markResultConsumed(awaited.value);
+        return awaited.value;
+      }
+      return stored.run;
+    }
+    return await get(sessionId) ?? { ...existing, status: "aborted", completedAt: new Date().toISOString() };
+  }
+
   return {
-    extensionRuntime: { start, resume, get: getForParent, steer, notifyParent },
+    extensionRuntime: { start, resume, get: getForParent, steer, stop, markConsumed: markResultConsumed, notifyParent },
     get,
     listActive: (parentSessionId) => Array.from(getSubagentRuns().values())
       .map(({ run }) => run)

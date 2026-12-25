@@ -33,6 +33,7 @@ export async function GET(
     const context = buildSessionContext(sm.getEntries() as never, before ?? leafId, {
       deferThinking,
       deferToolResultImages,
+      deferUserImages: deferToolResultImages,
       tail,
       excludeLeaf: Boolean(before),
       sessionId: id,

@@ -56,8 +56,9 @@ export async function GET(
     const context = buildSessionContext(entries as never, leafId, {
       deferThinking,
       deferToolResultImages,
+      deferUserImages: deferToolResultImages,
       tail,
-      sessionId: id, // local: lazy URLs for historical tool-result images
+      sessionId: id, // local: lazy URLs for historical tool-result and user images
     });
     const totalActiveMs = computeSessionTotalActiveMs(entries);
     // Cumulative usage over ALL entries, including history compacted away —

@@ -1,5 +1,6 @@
 import {
   isEventIncludedInSnapshot,
+  stripThinkingSignaturesFromMessage,
   toClientAgentEvent,
   type AgentEventLike,
 } from "./agent-event-wire";
@@ -115,7 +116,7 @@ export function createAgentEventStream(
           });
           for (const event of bufferedEvents) forwardEvent(event, snapshot);
           if (snapshot !== undefined && snapshot !== null) {
-            encode({ type: "message_start", message: snapshot,
+            encode({ type: "message_start", message: stripThinkingSignaturesFromMessage(snapshot),
               ...(activity ? { activityAt: activity.lastActivityAt } : {}) });
           }
           snapshotPublished = true;

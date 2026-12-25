@@ -1,5 +1,6 @@
 import { createReadStream } from "node:fs";
 import { createInterface } from "node:readline";
+import { splitFileAttachmentPaths } from "./file-attachments";
 import type { SessionInfo } from "./types";
 
 const MAX_FILES = 500;
@@ -65,7 +66,8 @@ export async function searchSessionContents(
         const content: unknown = entry.message.content;
         const blocks = typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content : [];
         const textBlocks = blocks.flatMap((block, blockIndex) => block?.type === "text" && typeof block.text === "string" ? [{ text: block.text as string, blockIndex }] : []);
-        const text = textBlocks.map((block) => block.text).join("\n");
+        const rawText = textBlocks.map((block) => block.text).join("\n");
+        const text = entry.message.role === "user" ? splitFileAttachmentPaths(rawText).text : rawText;
         const match = matcher.exec(text);
         if (!match) continue;
         const start = match.index;

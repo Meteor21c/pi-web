@@ -4,10 +4,12 @@ import { createContext, useContext, useMemo, type MouseEvent } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import { useI18n } from "@/hooks/useI18n";
 import { useFileContextMenu } from "@/hooks/useFileContextMenu";
+import { useLazyMarkdownPlugins } from "@/hooks/useLazyMarkdownPlugins";
 import { looksLikeLocalFileReference, resolveLocalFileHref, resolveLocalFileReference, shouldOpenLocalFileInApp } from "@/lib/file-links";
 import { getFileApiUrl } from "@/lib/file-paths";
 import { markdownRehypePlugins, markdownRemarkPlugins, markdownUrlTransform, normalizeDisplayMath } from "@/lib/markdown";
 import { isSvgMarkup, MermaidBlock, CodeBlock, SvgBlock } from "./MermaidBlock";
+import { DiffCodeBlock } from "./DiffCodeBlock";
 import { ImagePreview } from "./ImagePreview";
 
 interface MarkdownBodyProps {
@@ -24,6 +26,7 @@ const InsideMarkdownLink = createContext(false);
 export function MarkdownBody({ children, className, isStreaming, cwd, sessionId, onOpenFile }: MarkdownBodyProps) {
   const { t } = useI18n();
   const openFileMenu = useFileContextMenu();
+  const rehypePlugins = useLazyMarkdownPlugins(markdownRehypePlugins);
   const normalizedMarkdown = useMemo(() => normalizeDisplayMath(children), [children]);
   const standaloneSvg = isSvgMarkup(children);
   // Stable renderer identities keep stateful blocks mounted across message hover updates.
@@ -46,6 +49,9 @@ export function MarkdownBody({ children, className, isStreaming, cwd, sessionId,
         }
         if (isSvgMarkup(raw) && (lang === "svg" || lang === "xml" || lang === "html" || lang === "xhtml" || !lang)) {
           return <SvgBlock code={raw.replace(/\n$/, "")} isStreaming={isStreaming} defaultPreview />;
+        }
+        if (lang === "diff" || lang === "patch") {
+          return <DiffCodeBlock code={raw.replace(/\n$/, "")} lang={lang} isStreaming={isStreaming} />;
         }
         return <CodeBlock code={raw.replace(/\n$/, "")} lang={lang} isStreaming={isStreaming} />;
       }
@@ -173,7 +179,7 @@ export function MarkdownBody({ children, className, isStreaming, cwd, sessionId,
       ) : (
         <ReactMarkdown
           remarkPlugins={markdownRemarkPlugins}
-          rehypePlugins={markdownRehypePlugins}
+          rehypePlugins={rehypePlugins}
           urlTransform={onOpenFile ? markdownUrlTransform : undefined}
           components={components}
         >

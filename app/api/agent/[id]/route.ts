@@ -21,6 +21,7 @@ export async function POST(
     const archived = () => NextResponse.json({ error: "Restore this chat before continuing it", accepted: false, code: "prompt_rejected" }, { status: 409 });
     if (desktopProjectSessionBlocked(id)) return archived();
     if (commandType === "set_work_mode" || commandType === "reload" || commandType === "extension_ui_response" || commandType === "extension_ui_input"
+      || commandType === "extension_ui_card_message" || commandType === "extension_ui_card_fallback"
       || commandType === "set_side_question_parent_approval" || commandType === "fork_side_question" || commandType === "adopt_side_question"
       || body.computerUseApprovalPolicy !== undefined) {
       if (!isApiRequestAllowed(req)) return NextResponse.json({ error: "Untrusted API request" }, { status: 403 });
@@ -92,7 +93,7 @@ export async function POST(
 
 // GET /api/agent/[id] - Get current agent state
 export async function GET(
-  _req: Request,
+  req: Request,
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
@@ -104,6 +105,12 @@ export async function GET(
     }
 
     const state = rebrandMeteorAgentState(await session.send({ type: "get_state" }));
+    const slim = new URL(req.url).searchParams.has("slim");
+    if (slim && state && typeof state === "object" && !Array.isArray(state) && "systemPrompt" in state) {
+      const rest = { ...(state as Record<string, unknown>) };
+      delete rest.systemPrompt;
+      return NextResponse.json({ running: true, state: rest });
+    }
     return NextResponse.json({ running: true, state });
   } catch (error) {
     return NextResponse.json({ error: String(error) }, { status: 500 });

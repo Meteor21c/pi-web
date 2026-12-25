@@ -18,10 +18,11 @@ const { cacheSessionPath, invalidateSessionPathCache } = await jiti.import("../.
 
 const origin = "http://localhost";
 
-function checkedFile(filePath, type, projectId, method = "GET", body, sessionId) {
+function checkedFile(filePath, type, projectId, method = "GET", body, sessionId, conflict) {
   const params = new URLSearchParams({ type });
   if (projectId !== undefined) params.set("projectId", projectId);
   if (sessionId !== undefined) params.set("sessionId", sessionId);
+  if (conflict !== undefined) params.set("conflict", conflict);
   const encoded = encodeFilePathForApi(filePath);
   const isUpload = body instanceof FormData;
   const request = new NextRequest(origin + `/api/files/${encoded}?${params}`, {
@@ -138,6 +139,46 @@ test("named file browsing uses only current directories and changes take effect 
   assert.equal(uploadResponse.status, 200);
   assert.deepEqual((await uploadResponse.json()).uploaded, ["draft.txt"]);
   assert.equal((await readBySession(path.join(defaultDirectory, "draft.txt"))).status, 200);
+
+  const duplicateUploads = () => {
+    const batch = new FormData();
+    batch.append("files", new Blob(["first"]), "draft.txt");
+    batch.append("files", new Blob(["second"]), "draft.txt");
+    batch.append("files", new Blob(["already numbered"]), "draft (1).txt");
+    return batch;
+  };
+  for (const conflict of ["error", "skip", "overwrite"]) {
+    assert.equal((await checkedFile(defaultDirectory, "upload", id, "POST", duplicateUploads(), undefined, conflict)).status, 400);
+  }
+  assert.equal((await checkedFile(outside, "upload", id, "POST", duplicateUploads(), undefined, "rename")).status, 403);
+  const duplicateResponse = await checkedFile(defaultDirectory, "upload", id, "POST", duplicateUploads(), undefined, "rename");
+  assert.equal(duplicateResponse.status, 200);
+  assert.deepEqual(await duplicateResponse.json(), {
+    uploaded: ["draft (2).txt", "draft (3).txt", "draft (1).txt"],
+    skipped: [],
+    errors: [],
+  });
+  for (const [name, content] of [
+    ["draft.txt", "new project document"],
+    ["draft (1).txt", "already numbered"],
+    ["draft (2).txt", "first"],
+    ["draft (3).txt", "second"],
+  ]) {
+    const saved = await readBySession(path.join(defaultDirectory, name));
+    assert.equal((await saved.json()).content, content);
+  }
+
+  const mixedSizes = new FormData();
+  mixedSizes.append("files", new Blob(["small attachment"]), "small.txt");
+  mixedSizes.append("files", new Blob([new Uint8Array(25 * 1024 * 1024 + 1)]), "oversized.bin");
+  const mixedResponse = await checkedFile(defaultDirectory, "upload", id, "POST", mixedSizes, undefined, "rename");
+  assert.equal(mixedResponse.status, 207);
+  assert.deepEqual(await mixedResponse.json(), {
+    uploaded: ["small.txt"],
+    skipped: [],
+    errors: [{ name: "oversized.bin", error: "Each upload must be 25MB or smaller" }],
+  });
+
   await setSessionProject(sessionId, null);
   assert.equal((await readBySession(outsideNote)).status, 403);
   assert.equal((await readBySession(attachment)).status, 200);
