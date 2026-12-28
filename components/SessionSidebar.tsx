@@ -363,6 +363,9 @@ function MeteorAgentTitle() {
 
   useEffect(() => () => { if (revertTimerRef.current) clearTimeout(revertTimerRef.current); }, []);
 
+  const [logoFallbackIndex, setLogoFallbackIndex] = useState(0);
+  const logoSrc = logoFallbackIndex === 0 ? "/icons/meteoragent-touch.png" : logoFallbackIndex === 1 ? "/icons/logo.png" : null;
+
   return (
     <button
       onClick={handleClick}
@@ -375,7 +378,34 @@ function MeteorAgentTitle() {
         minWidth: "6ch",
       }}
     >
-      <Image src="/icons/meteoragent-touch.png" width={26} height={26} alt="" priority style={{ borderRadius: 7 }} />
+      {logoSrc ? (
+        <Image
+          src={logoSrc}
+          width={26}
+          height={26}
+          alt=""
+          priority
+          style={{ borderRadius: 7 }}
+          onError={() => setLogoFallbackIndex((current) => current + 1)}
+        />
+      ) : (
+        <span
+          aria-hidden="true"
+          style={{
+            width: 26,
+            height: 26,
+            borderRadius: 7,
+            display: "inline-grid",
+            placeItems: "center",
+            background: "var(--accent)",
+            color: "var(--accent-contrast)",
+            fontSize: 13,
+            fontWeight: 800,
+          }}
+        >
+          M
+        </span>
+      )}
       <span>{display}</span>
     </button>
   );

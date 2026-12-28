@@ -31,7 +31,11 @@ async function fetchLatestVersion(): Promise<AppUpdateResponse> {
   const desktop = platform === "macos-arm64" || platform === "windows-x64";
   const response = await fetch(desktop ? desktopManifestUrl : NPM_LATEST_URL, {
     cache: "no-store",
-    headers: { Accept: "application/json" },
+    headers: {
+      Accept: "application/json",
+      "Cache-Control": "no-cache",
+      Pragma: "no-cache",
+    },
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
   if (!response.ok) throw new Error(`Update server returned HTTP ${response.status}`);
@@ -92,15 +96,17 @@ export async function GET(request: Request) {
       releaseUrl: "",
       releaseNotes: [],
       automaticUpdateSupported: false,
-    } satisfies AppUpdateResponse);
+    } satisfies AppUpdateResponse, { headers: { "Cache-Control": "no-store" } });
   }
   try {
     const forceRefresh = new URL(request.url).searchParams.get("refresh") === "1";
-    return NextResponse.json(await loadUpdateStatus(forceRefresh));
+    return NextResponse.json(await loadUpdateStatus(forceRefresh), {
+      headers: { "Cache-Control": "no-store" },
+    });
   } catch (error) {
     return NextResponse.json(
       { error: error instanceof Error ? error.message : String(error) },
-      { status: 502 },
+      { status: 502, headers: { "Cache-Control": "no-store" } },
     );
   }
 }

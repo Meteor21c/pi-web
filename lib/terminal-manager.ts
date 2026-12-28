@@ -54,6 +54,10 @@ function shellEnvironment(): Record<string, string> {
   // Windows shells (Git Bash / MSYS2, cmd, PowerShell) otherwise inherit the
   // system ANSI codepage (e.g. GBK on zh-CN) and mangle non-ASCII filenames.
   if (!process.env.LANG && !process.env.LC_ALL && !process.env.LC_CTYPE) env.LANG = "C.UTF-8";
+  if (process.platform === "win32") {
+    if (!Object.keys(env).some((k) => k.toUpperCase() === "PYTHONUTF8")) env.PYTHONUTF8 = "1";
+    if (!Object.keys(env).some((k) => k.toUpperCase() === "PYTHONIOENCODING")) env.PYTHONIOENCODING = "utf-8";
+  }
   return env;
 }
 

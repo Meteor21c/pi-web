@@ -45,7 +45,13 @@ import { createSideBlockedToolsExtension } from "./side-tool-policy";
 import { formatSessionForkTitle, prepareSessionForkOrigin } from "./session-fork-store";
 import { getProjectTrustStatus, projectTrustReloadOptions } from "./project-trust";
 import { desktopProjectSessionBlocked, getActiveProjectRoots, getNamedProject, getProjectSnapshot, isProjectDirectory, sessionProjectId, setSessionProject } from "./project-store";
-import { allowsProjectToolPath, isProjectFileTool } from "./project-tool-paths";
+import {
+  allowsProjectToolPath,
+  collectSkillReadRoots,
+  collectTempToolArtifactReadRoots,
+  isProjectFileTool,
+} from "./project-tool-paths";
+import { createDocparserCompatExtension } from "./docparser-compat";
 import { getStandaloneChatDirectory } from "./standalone-chat-directory";
 import { persistExplicitStartupPreferences } from "./startup-preferences";
 import { notifySessionComplete } from "./web-push";
@@ -425,6 +431,7 @@ export class AgentSessionWrapper {
   private computerUseApprovalRun?: ComputerUseApprovalRun;
   private readonly wrappedLaunchTools = new WeakSet<object>();
   private readonly autoApprovedLaunches = new Set<string>();
+  private readonly tempToolArtifactReadRoots = new Set<string>();
   private extensionStatuses = new Map<string, string>();
   private extensionWidgets = new Map<string, ExtensionWidgetItem>();
   private activeExtensionWidgets = new Map<string, ActiveExtensionWidget>();
@@ -488,6 +495,12 @@ export class AgentSessionWrapper {
     this.installPromptPresetProjection();
     this.installThinkingSelection();
     this.clearToolFileChangeTracking = installToolFileChangeTracking(inner);
+    for (const entry of entries) {
+      const candidate = entry as { type?: string; message?: { role?: string; isError?: boolean; details?: unknown } };
+      if (candidate.type === "message" && candidate.message?.role === "toolResult" && !candidate.message.isError) {
+        this.recordToolResultArtifacts(candidate.message.details);
+      }
+    }
   }
 
   get sessionId(): string {
@@ -634,6 +647,10 @@ export class AgentSessionWrapper {
         // Pi dispatches nested calls via the extension runner, independently of
         // Agent.beforeToolCall. Apply the same policy to each nested operation.
         pi.on("tool_call", (event) => event.parentToolCallId ? getWrapper()?.guardToolCall(event.toolName, event.input) : undefined);
+        pi.on("tool_result", (event) => {
+          if (!event.isError) getWrapper()?.recordToolResultArtifacts(event.details);
+          return undefined;
+        });
         pi.registerTool(defineTool({
           name: GOAL_REPORT_TOOL,
           label: "Goal progress",
@@ -1171,6 +1188,7 @@ export class AgentSessionWrapper {
         const activeToolNames = [...(this.configuredToolNames ?? this.inner.getActiveToolNames())];
         this.extensionStatuses.clear();
         this.resetExtensionWidgetsForReload();
+        if (typeof this.inner.reload !== "function") return { success: true };
         // Refresh the package settings before ResourceLoader resolves packages.
         await this.inner.settingsManager?.reload?.();
         this.syncProjectTrust();
@@ -1427,6 +1445,33 @@ export class AgentSessionWrapper {
     ).map(({ name }) => name));
   }
 
+  recordToolResultArtifacts(details: unknown): void {
+    for (const root of collectTempToolArtifactReadRoots(details)) {
+      if (this.tempToolArtifactReadRoots.size >= 128) {
+        const oldest = this.tempToolArtifactReadRoots.values().next().value;
+        if (oldest !== undefined) this.tempToolArtifactReadRoots.delete(oldest);
+      }
+      this.tempToolArtifactReadRoots.add(root);
+    }
+  }
+
+  private getReadOnlyToolPaths(): string[] {
+    const skillRoots = collectSkillReadRoots(this.inner.resourceLoader?.getSkills?.()?.skills ?? []);
+    if (this.tempToolArtifactReadRoots.size === 0) return skillRoots;
+    return [...skillRoots, ...this.tempToolArtifactReadRoots];
+  }
+
+  canReadProjectPath(targetPath: string): boolean {
+    const snapshot = getProjectSnapshot();
+    const projectId = snapshot.assignments[this.sessionId];
+    if (projectId === undefined) return true;
+    const project = snapshot.projects.find((item) => item.id === projectId);
+    if (!project) return false;
+    return allowsProjectToolPath("read", { path: targetPath }, this.cwd, [...getActiveProjectRoots(project)], {
+      readOnlyRoots: this.getReadOnlyToolPaths(),
+    });
+  }
+
   private guardToolCall(name: string, args?: unknown): { block: true; reason: string } | undefined {
     const fileTool = isProjectFileTool(name);
     if (fileTool || name === "bash" || name === "powershell") {
@@ -1435,7 +1480,9 @@ export class AgentSessionWrapper {
       if (projectId !== undefined) {
         const project = snapshot.projects.find((item) => item.id === projectId);
         const allowed = project && (fileTool
-          ? allowsProjectToolPath(name, args, this.cwd, [...getActiveProjectRoots(project)])
+          ? allowsProjectToolPath(name, args, this.cwd, [...getActiveProjectRoots(project)], {
+              readOnlyRoots: name === "read" ? this.getReadOnlyToolPaths() : undefined,
+            })
           : isProjectDirectory(this.cwd, project));
         if (!allowed) {
           return { block: true, reason: "该文件路径不在当前项目的可访问文件夹内，或文件已不可用。" };
@@ -3215,12 +3262,14 @@ export class AgentSessionWrapper {
   }
 
   private syncProjectTrust(): void {
+    const setProjectTrusted = this.inner.settingsManager?.setProjectTrusted?.bind(this.inner.settingsManager);
+    if (!setProjectTrusted) return;
     if (restrictProjectWorkspace(sessionProjectId(this.sessionId), this.cwd)) {
-      this.inner.settingsManager.setProjectTrusted(false);
+      setProjectTrusted(false);
       return;
     }
     const status = getProjectTrustStatus(this.cwd, getAgentDir());
-    this.inner.settingsManager.setProjectTrusted(status.trusted);
+    setProjectTrusted(status.trusted);
   }
 }
 
@@ -3657,6 +3706,10 @@ export async function startRpcSession(
                 includeMcp: true,
                 subagentTools: () => subagentResources.tools,
               }) : []),
+              ...(subagentResources.loadExtensions ? [createDocparserCompatExtension({
+                canReadPath: (targetPath) => registry.get(sessionManager.getSessionId())?.canReadProjectPath(targetPath) ?? true,
+                onArtifactsCreated: (details) => registry.get(sessionManager.getSessionId())?.recordToolResultArtifacts(details),
+              })] : []),
               createRelaySummaryPolicyExtension(),
             ],
             extensionsOverride: (base) => preferUserProjectCommandExtensions(base),
@@ -3692,6 +3745,10 @@ export async function startRpcSession(
                 () => listSubagentProfiles(sessionCwd),
               ),
               createMeteorAgentBrandExtension(),
+              createDocparserCompatExtension({
+                canReadPath: (targetPath) => registry.get(sessionManager.getSessionId())?.canReadProjectPath(targetPath) ?? true,
+                onArtifactsCreated: (details) => registry.get(sessionManager.getSessionId())?.recordToolResultArtifacts(details),
+              }),
               ...(sideQuestion ? [createSideBlockedToolsExtension(SUBAGENT_CONTROL_TOOL_NAMES)] : []),
               AgentSessionWrapper.goalExtension(() => registry.get(sessionManager.getSessionId())),
               createRelaySummaryPolicyExtension(),

@@ -11,6 +11,20 @@ export interface DesktopUpdateInstallStatus extends AppUpdateInstallStatus {
   errorCode?: "busy" | "stale" | "network" | "integrity" | "install" | "rolled-back" | "unavailable";
 }
 
+export interface DesktopClipboardFile {
+  name: string;
+  type: string;
+  data: Uint8Array;
+}
+
+export interface DesktopClipboardFilesResult {
+  files: DesktopClipboardFile[];
+  skippedDirectories: number;
+  skippedTooLarge: number;
+  skippedUnavailable: number;
+  truncatedCount: number;
+}
+
 declare global {
   interface Window {
     piDesktop?: {
@@ -20,6 +34,8 @@ declare global {
       cancelSessionStorage?: () => Promise<DesktopSessionStorage | null>;
       getDesktopUpdateStatus?: () => Promise<DesktopUpdateInstallStatus>;
       startDesktopUpdate?: (version: string) => Promise<DesktopUpdateInstallStatus>;
+      hasClipboardFiles?: () => boolean;
+      readClipboardFiles?: () => Promise<DesktopClipboardFilesResult>;
     };
   }
 }

@@ -2,18 +2,24 @@ import { realpathSync } from "fs";
 import path from "path";
 import { isWindowsAbsolutePath } from "./paths";
 
+function stripWindowsExtendedPrefix(filePath: string): string {
+  return filePath.replace(/^\\\\\?\\([a-zA-Z]:[\\/])/, "$1");
+}
+
 /**
  * Lexical containment check. Accepts either canonical form on both sides: it
  * re-resolves through path.win32/path.posix and case-folds on Windows, so
  * separator style and drive-letter case never decide the answer.
  */
 export function isPathWithinRoots(target: string, roots: Set<string>): boolean {
+  const cleanTarget = stripWindowsExtendedPrefix(target);
   for (const root of roots) {
-    const useWindowsRules = isWindowsAbsolutePath(target) || isWindowsAbsolutePath(root);
+    const cleanRoot = stripWindowsExtendedPrefix(root);
+    const useWindowsRules = isWindowsAbsolutePath(cleanTarget) || isWindowsAbsolutePath(cleanRoot);
     const resolver = useWindowsRules ? path.win32 : path;
     const sep = useWindowsRules ? "\\" : path.sep;
-    const normalized = resolver.resolve(target);
-    const normalizedRoot = resolver.resolve(root);
+    const normalized = resolver.resolve(cleanTarget);
+    const normalizedRoot = resolver.resolve(cleanRoot);
     const comparable = useWindowsRules ? normalized.toLowerCase() : normalized;
     const comparableRoot = useWindowsRules ? normalizedRoot.toLowerCase() : normalizedRoot;
     const rootWithSep = comparableRoot.endsWith(sep) ? comparableRoot : comparableRoot + sep;

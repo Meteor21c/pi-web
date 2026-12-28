@@ -1382,7 +1382,11 @@ export function PluginsConfig({
       const next = (await res.json()) as CommunityPluginCatalogResponse & { error?: string };
       if (!res.ok || next.error) throw new Error(next.error ?? `HTTP ${res.status}`);
       setCatalogData(next);
-      if (next.warning) setCatalogError(t("i18n.pluginCatalogStaleWarning"));
+      if (next.warning) {
+        setCatalogError(t(next.source === "cache"
+          ? "i18n.pluginCatalogStaleWarning"
+          : "i18n.pluginCatalogPartialWarning"));
+      }
     } catch (err) {
       setCatalogError(err instanceof Error ? err.message : String(err));
     } finally {

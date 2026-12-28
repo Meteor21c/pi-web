@@ -74,6 +74,7 @@ export function NewSessionWelcome({ isMobile, chatInputRef }: { isMobile: boolea
   const [weather, setWeather] = useState<WeatherInfo | null>(null);
   const [update, setUpdate] = useState<AppUpdateResponse | null>(null);
   const [tipIndex, setTipIndex] = useState(0);
+  const [logoFallbackIndex, setLogoFallbackIndex] = useState(0);
 
   useEffect(() => {
     const cached = readCachedWeather();
@@ -144,7 +145,37 @@ export function NewSessionWelcome({ isMobile, chatInputRef }: { isMobile: boolea
         {/* Brand row */}
         <div className="ui-welcome-brand" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, marginBottom: 30 }}>
           <div style={{ display: "flex", alignItems: "center", gap: isMobile ? 8 : 12, minWidth: 0 }}>
-            <Image className="ui-welcome-logo" src="/icons/meteoragent-touch.png" width={40} height={40} alt="" priority style={{ flexShrink: 0, borderRadius: 10 }} />
+            {logoFallbackIndex < 2 ? (
+              <Image
+                className="ui-welcome-logo"
+                src={logoFallbackIndex === 0 ? "/icons/meteoragent-touch.png" : "/icons/logo.png"}
+                width={40}
+                height={40}
+                alt=""
+                priority
+                style={{ flexShrink: 0, borderRadius: 10 }}
+                onError={() => setLogoFallbackIndex((current) => current + 1)}
+              />
+            ) : (
+              <span
+                className="ui-welcome-logo"
+                aria-hidden="true"
+                style={{
+                  width: 40,
+                  height: 40,
+                  borderRadius: 10,
+                  flexShrink: 0,
+                  display: "inline-grid",
+                  placeItems: "center",
+                  background: "var(--accent)",
+                  color: "var(--accent-contrast)",
+                  fontSize: 20,
+                  fontWeight: 800,
+                }}
+              >
+                M
+              </span>
+            )}
             <span style={{ fontSize: 26, color: "var(--text)", fontWeight: 700, letterSpacing: "-0.02em", whiteSpace: "nowrap" }}>MeteorAgent</span>
             {update?.desktop && (
               <button

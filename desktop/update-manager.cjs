@@ -27,13 +27,13 @@ async function matchesFile(path, sha256, bytes) {
   }
 }
 
-async function getUpdateResponse(request, url, timeout, contentType) {
+async function getUpdateResponse(request, url, timeout, contentType, extraHeaders = {}) {
   let response;
   try {
     response = await request(url, {
       cache: "no-store",
       redirect: "error",
-      headers: { Accept: contentType, "Accept-Encoding": "identity" },
+      headers: { Accept: contentType, "Accept-Encoding": "identity", ...extraHeaders },
       signal: AbortSignal.timeout(timeout),
     });
   } catch {
@@ -47,7 +47,13 @@ async function getUpdateResponse(request, url, timeout, contentType) {
 }
 
 async function fetchUpdateManifest(request) {
-  const response = await getUpdateResponse(request, desktopManifestUrl, 10_000, "application/json");
+  const response = await getUpdateResponse(
+    request,
+    desktopManifestUrl,
+    10_000,
+    "application/json",
+    { "Cache-Control": "no-cache", Pragma: "no-cache" },
+  );
   const chunks = [];
   let bytes = 0;
   try {

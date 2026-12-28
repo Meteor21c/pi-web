@@ -10,4 +10,6 @@ contextBridge.exposeInMainWorld("piDesktop", {
   cancelSessionStorage: () => ipcRenderer.invoke("magent:cancel-session-storage"),
   getDesktopUpdateStatus: () => ipcRenderer.invoke("magent:desktop-update-status"),
   startDesktopUpdate: (version) => ipcRenderer.invoke("magent:desktop-update-start", version),
+  hasClipboardFiles: () => ipcRenderer.sendSync("magent:has-clipboard-files") === true,
+  readClipboardFiles: () => ipcRenderer.invoke("magent:read-clipboard-files"),
 });

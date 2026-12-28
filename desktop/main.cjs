@@ -1,7 +1,7 @@
 "use strict";
 
 /* eslint-disable @typescript-eslint/no-require-imports -- The desktop entry point is CommonJS. */
-const { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, session, shell } = require("electron");
+const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, session, shell } = require("electron");
 const { fork } = require("node:child_process");
 const { randomBytes } = require("node:crypto");
 const { createWriteStream, existsSync, mkdirSync } = require("node:fs");
@@ -9,6 +9,7 @@ const { homedir } = require("node:os");
 const { delimiter, dirname, join, resolve } = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
 const { createSessionStorage } = require("./session-storage.cjs");
+const { hasClipboardFiles, readClipboardFiles } = require("./clipboard-files.cjs");
 const { createDesktopUpdater } = require("./update-manager.cjs");
 const { desktopManifestUrl, isNewerStableVersion, parseDesktopInstaller } = require("./update-manifest.cjs");
 const { prepareDesktopInstall, readDesktopUpdateResult, signalDesktopUpdateReady } = require("./update-apply.cjs");
@@ -375,7 +376,11 @@ async function checkForUpdatesFromMenu() {
     const response = await fetch(desktopManifestUrl, {
       cache: "no-store",
       redirect: "error",
-      headers: { Accept: "application/json" },
+      headers: {
+        Accept: "application/json",
+        "Cache-Control": "no-cache",
+        Pragma: "no-cache",
+      },
       signal: AbortSignal.timeout(10_000),
     });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -390,19 +395,29 @@ async function checkForUpdatesFromMenu() {
       return;
     }
     const status = desktopUpdater.getProgress();
-    const buttons = status.supported ? ["立即更新并重启", "稍后"] : ["好"];
+    if (status.phase === "downloading" || status.phase === "verifying" || status.phase === "preparing-restart") {
+      await dialog.showMessageBox(mainWindow, {
+        type: "info",
+        message: `正在更新至 v${status.targetVersion ?? installer.version}`,
+        detail: "更新正在后台下载或准备重启，请稍候。",
+      });
+      return;
+    }
+    const canAutoUpdate = Boolean(status.automaticUpdateSupported && installer.automatic);
+    const buttons = canAutoUpdate ? ["立即更新并重启", "稍后"] : ["前往下载", "稍后"];
     const { response: choice } = await dialog.showMessageBox(mainWindow, {
       type: "info",
       message: `发现新版本 v${installer.version}`,
-      detail: status.supported
+      detail: canAutoUpdate
         ? `当前版本 v${currentVersion}，点击“立即更新并重启”将自动下载校验并升级。`
-        : `当前版本 v${currentVersion}，请前往官网下载最新安装包覆盖安装。`,
+        : `当前版本 v${currentVersion}，当前安装目录不支持应用内自动更新，请下载最新安装包覆盖安装。`,
       buttons,
       defaultId: 0,
       cancelId: buttons.length - 1,
     });
-    if (status.supported && choice === 0) {
-      desktopUpdater.start(installer.version);
+    if (choice === 0) {
+      if (canAutoUpdate) desktopUpdater.start(installer.version);
+      else openWebLink(installer.url);
     }
   } catch (error) {
     await dialog.showMessageBox(mainWindow, {
@@ -510,6 +525,18 @@ async function start() {
   ipcMain.handle("magent:desktop-update-start", (event, version) => {
     requireMainWindow(event);
     return { ...desktopUpdater.start(version), runningSessionIds: [] };
+  });
+  ipcMain.on("magent:has-clipboard-files", (event) => {
+    try {
+      requireMainWindow(event);
+      event.returnValue = hasClipboardFiles(clipboard);
+    } catch {
+      event.returnValue = false;
+    }
+  });
+  ipcMain.handle("magent:read-clipboard-files", async (event) => {
+    requireMainWindow(event);
+    return readClipboardFiles(clipboard);
   });
   ipcMain.handle("magent:select-directory", async (event) => {
     const window = requireMainWindow(event);

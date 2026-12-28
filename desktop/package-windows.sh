@@ -109,6 +109,7 @@ npm_args=(
   test -f node_modules/@next/swc-win32-x64-msvc/next-swc.win32-x64-msvc.node
   test -f node_modules/node-pty/prebuilds/win32-x64/conpty.node
   test -f node_modules/node-pty/prebuilds/win32-x64/conpty/OpenConsole.exe
+  test -f node_modules/mammoth/package.json
   test -f node_modules/@img/sharp-win32-x64/lib/libvips-42.dll
   if [[ -d node_modules/.meteoragent-runtime-backups ]]; then
     mv node_modules/.meteoragent-runtime-backups "$stage/runtime-backups"
@@ -130,7 +131,7 @@ cp "$desktop_dir/windows/tools/"{package.json,package-lock.json} "$stage/tools/"
 cp "$desktop_dir/windows/brand-exe.mjs" "$stage/tools/"
 "$node_bin" "$stage/tools/brand-exe.mjs" "$app/electron.exe" "$icon" "$app/MeteorAgent Beta.exe" "$agent_version"
 mv "$app/electron.exe" "$stage/electron.exe"
-cp "$desktop_dir/"{main,preload,server,session-storage,shell-env,desktop-settings,update-apply,update-manager,update-manifest,update-patch}.cjs \
+cp "$desktop_dir/"{main,preload,server,session-storage,shell-env,desktop-settings,clipboard-files,update-apply,update-manager,update-manifest,update-patch}.cjs \
   "$desktop_dir/assets/magent-desktop.png" "$resources/app/"
 python3 - "$resources/app/package.json" "$agent_version" <<'PY'
 import json

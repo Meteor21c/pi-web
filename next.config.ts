@@ -25,6 +25,7 @@ const nextConfig: NextConfig = {
   images: { unoptimized: true },
   outputFileTracingRoot: configDir,
   serverExternalPackages: [
+    "mammoth",
     "node-pty",
     "undici",
     "web-push",

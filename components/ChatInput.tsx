@@ -1795,6 +1795,40 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
         processComposerFiles(files);
         return;
       }
+      const desktopBridge = window.piDesktop;
+      const hasNativeFiles = Boolean(
+        desktopBridge?.readClipboardFiles
+        && (desktopBridge.hasClipboardFiles?.()
+          || (e.clipboardData.types.includes("Files") && !e.clipboardData.getData("text/plain"))),
+      );
+      if (hasNativeFiles && desktopBridge?.readClipboardFiles) {
+        e.preventDefault();
+        void desktopBridge.readClipboardFiles().then((result) => {
+          if (!composerMountedRef.current) return;
+          const nativeFiles = result.files.map((item) => {
+            const copy = new Uint8Array(item.data.byteLength);
+            copy.set(item.data);
+            return new File([copy.buffer], item.name, { type: item.type || "application/octet-stream" });
+          });
+          if (nativeFiles.length > 0) {
+            processComposerFiles(nativeFiles);
+          }
+          const notices: string[] = [];
+          if (result.skippedDirectories > 0) notices.push(t("chat.clipboardFolderUnsupported"));
+          if (result.skippedTooLarge > 0) notices.push(t("chat.clipboardFileTooLarge"));
+          if (nativeFiles.length === 0 && notices.length === 0 && result.skippedUnavailable > 0) {
+            notices.push(t("chat.clipboardReadFailed"));
+          }
+          if (notices.length > 0) {
+            setFileUploadError(notices.join("\n"));
+          }
+        }).catch(() => {
+          if (composerMountedRef.current) {
+            setFileUploadError(t("chat.clipboardReadFailed"));
+          }
+        });
+        return;
+      }
     }
 
     const html = e.clipboardData.getData("text/html");
@@ -1827,7 +1861,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
       ta.focus();
       ta.setSelectionRange(start + markdown.length, start + markdown.length);
     });
-  }, [compact, processComposerFiles, updateAtQuery]);
+  }, [compact, processComposerFiles, t, updateAtQuery]);
 
   useEffect(() => {
     if (slashQuery === null) {

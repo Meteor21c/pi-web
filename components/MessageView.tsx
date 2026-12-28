@@ -1713,6 +1713,33 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+export function formatToolPathPreview(rawPath: string): string {
+  const pkgMatch = /(?:^|[\\/])\.pi[\\/]agent[\\/]npm[\\/]node_modules[\\/]((?:@[^\\/]+[\\/])?[^\\/]+)[\\/](.+)$/i.exec(rawPath);
+  if (pkgMatch) {
+    const tail = pkgMatch[2].split(/[\\/]/).filter(Boolean).pop() ?? pkgMatch[2];
+    return `${pkgMatch[1]} · ${tail}`.slice(0, 120);
+  }
+  const skillMatch = /(?:^|[\\/])\.pi[\\/]agent[\\/]skills[\\/](.+)$/i.exec(rawPath);
+  if (skillMatch) {
+    return `skills · ${skillMatch[1].replace(/\\/g, "/")}`.slice(0, 120);
+  }
+  return rawPath.slice(0, 120);
+}
+
+export function formatToolErrorDisplay(text: string): { summary: string; details?: string } {
+  const trimmed = text.trim();
+  if (!trimmed) return { summary: "" };
+  const lines = trimmed.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const firstMeaningful = lines.find((line) => !/^at\s+/.test(line)) ?? lines[0] ?? trimmed;
+  const cleanedSummary = firstMeaningful.replace(
+    /(?:[a-zA-Z]:\\|\/)[^\s"'`]*?[\\/]\.pi[\\/]agent[\\/]npm[\\/]node_modules[\\/]((?:@[^\\/]+[\\/])?[^\\/]+)(?:[\\/][^\s"'`]*)*/gi,
+    (_match, pkg: string) => `[${pkg}]`,
+  );
+  const clipped = cleanedSummary.length > 220 ? `${cleanedSummary.slice(0, 217)}...` : cleanedSummary;
+  const needsFold = lines.length > 1 || trimmed.length > 220 || clipped !== trimmed;
+  return needsFold ? { summary: clipped, details: trimmed } : { summary: trimmed };
+}
+
 function PairedResult({ text, images, showText, isEmpty, isError }: {
   text: string;
   images: ImageContent[];
@@ -1721,6 +1748,7 @@ function PairedResult({ text, images, showText, isEmpty, isError }: {
   isError: boolean;
 }) {
   const { t } = useI18n();
+  const formattedError = isError && !isEmpty ? formatToolErrorDisplay(text) : null;
   return (
     <div
       style={{
@@ -1758,7 +1786,50 @@ function PairedResult({ text, images, showText, isEmpty, isError }: {
           })}
         </div>
       )}
-      {showText && (
+      {showText && formattedError?.details ? (
+        <div style={{ padding: "8px 10px", background: "var(--bg)" }}>
+          <div
+            style={{
+              color: "#f87171",
+              fontSize: "calc(12px + var(--chat-font-size-offset, 0px))",
+              lineHeight: 1.5,
+              wordBreak: "break-word",
+            }}
+          >
+            {formattedError.summary}
+          </div>
+          <details style={{ marginTop: 6 }}>
+            <summary
+              style={{
+                cursor: "pointer",
+                fontSize: 11,
+                color: "var(--text-dim)",
+                userSelect: "none",
+              }}
+            >
+              {t("chat.toolErrorDetails")}
+            </summary>
+            <pre
+              style={{
+                margin: "6px 0 0",
+                padding: "8px",
+                borderRadius: 6,
+                border: "1px solid rgba(248,113,113,0.2)",
+                background: "var(--bg-subtle)",
+                color: "#f87171",
+                fontSize: "calc(11px + var(--chat-font-size-offset, 0px))",
+                lineHeight: 1.45,
+                overflow: "auto",
+                maxHeight: 320,
+                whiteSpace: "pre-wrap",
+                wordBreak: "break-all",
+              }}
+            >
+              {formattedError.details}
+            </pre>
+          </details>
+        </div>
+      ) : showText && (
         <pre
           style={{
             margin: 0,
@@ -2139,8 +2210,8 @@ function getToolPreview(block: ToolCallContent): string {
 
   // Common tool input patterns
   if ("command" in input) return String(input.command).slice(0, 120);
-  if ("path" in input) return String(input.path).slice(0, 120);
-  if ("file_path" in input) return String(input.file_path).slice(0, 120);
+  if ("path" in input) return formatToolPathPreview(String(input.path));
+  if ("file_path" in input) return formatToolPathPreview(String(input.file_path));
   if ("pattern" in input) return String(input.pattern).slice(0, 120);
   if ("query" in input) return String(input.query).slice(0, 120);
 

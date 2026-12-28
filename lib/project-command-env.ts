@@ -14,6 +14,7 @@ const HOST_EXTENSION_NAME = "pi-web-project-command-environment";
 const HOST_EXTENSION_PATH = `<inline:${HOST_EXTENSION_NAME}>`;
 const POWERSHELL_HOST_EXTENSION_NAME = "pi-web-project-command-powershell";
 const POWERSHELL_HOST_EXTENSION_PATH = `<inline:${POWERSHELL_HOST_EXTENSION_NAME}>`;
+const POWERSHELL_UTF8_PREFIX = "try { $utf8NoBom = [System.Text.UTF8Encoding]::new($false); [Console]::InputEncoding = $utf8NoBom; [Console]::OutputEncoding = $utf8NoBom; $OutputEncoding = $utf8NoBom } catch {}\n";
 // Pi's own abort path settles well within this once the process tree is gone.
 const ABORT_SETTLE_GRACE_MS = 1000;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
@@ -73,6 +74,24 @@ function withAgentBinDirectory(
   return environment;
 }
 
+function hasEnvVarCaseInsensitive(environment: NodeJS.ProcessEnv, targetUpper: string): boolean {
+  return Object.keys(environment).some((name) => name.toUpperCase() === targetUpper);
+}
+
+function withWindowsUtf8Environment(
+  environment: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): NodeJS.ProcessEnv {
+  if (platform !== "win32") return environment;
+  if (!hasEnvVarCaseInsensitive(environment, "PYTHONUTF8")) {
+    environment.PYTHONUTF8 = "1";
+  }
+  if (!hasEnvVarCaseInsensitive(environment, "PYTHONIOENCODING")) {
+    environment.PYTHONIOENCODING = "utf-8";
+  }
+  return environment;
+}
+
 export function createProjectCommandBashOperations(
   options: ProjectCommandBashOperationsOptions = {},
 ): BashOperations {
@@ -86,9 +105,12 @@ export function createProjectCommandBashOperations(
 
   return {
     exec(command, cwd, executionOptions) {
-      const environment = withAgentBinDirectory(
-        sanitizeProjectCommandEnvironment(executionOptions.env ?? baseEnvironment, platform),
-        agentBinDir,
+      const environment = withWindowsUtf8Environment(
+        withAgentBinDirectory(
+          sanitizeProjectCommandEnvironment(executionOptions.env ?? baseEnvironment, platform),
+          agentBinDir,
+          platform,
+        ),
         platform,
       );
       const { onData, signal, timeout } = executionOptions;
@@ -170,13 +192,27 @@ export function createProjectCommandBashExtension(options: {
   };
 }
 
+export function createProjectCommandPowerShellOperations(
+  options: ProjectCommandBashOperationsOptions = {},
+): BashOperations {
+  const baseOperations = createProjectCommandBashOperations({
+    ...options,
+    localOperations: options.localOperations ?? createLocalPowerShellOperations(),
+  });
+  return {
+    exec(command, cwd, executionOptions) {
+      return baseOperations.exec(`${POWERSHELL_UTF8_PREFIX}${command}`, cwd, executionOptions);
+    },
+  };
+}
+
 /** Sanitized replacement for pi's built-in `powershell` tool across all sessions and subagents. */
 export function createProjectCommandPowerShellExtension(options: { cwd: string }): InlineExtension {
   return {
     name: POWERSHELL_HOST_EXTENSION_NAME,
     hidden: true,
     factory: (pi) => {
-      const operations = createProjectCommandBashOperations({ localOperations: createLocalPowerShellOperations() });
+      const operations = createProjectCommandPowerShellOperations();
       pi.registerTool({
         ...createPowerShellToolDefinition(options.cwd),
         defaultActive: false,

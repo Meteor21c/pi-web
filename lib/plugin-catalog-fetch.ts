@@ -71,7 +71,112 @@ function capabilitiesFor(types: Set<string>, category: CommunityPluginCategory) 
   } satisfies Record<CommunityPluginLocale, string[]>;
 }
 
-export function parsePiPackageCatalogHtml(html: string): CommunityPluginEntry[] {
+function parseKindLabels(raw: string): Set<string> {
+  const types = new Set<string>();
+  for (const part of raw.split(/[·•,/|]+/)) {
+    const label = part.trim().toLowerCase();
+    if (!label) continue;
+    if (label === "extension" || label === "extensions") types.add("extension");
+    else if (label === "skill" || label === "skills") types.add("skill");
+    else if (label === "prompt" || label === "prompts" || label === "prompt template" || label === "prompt templates") types.add("prompt");
+    else if (label === "theme" || label === "themes") types.add("theme");
+  }
+  return types;
+}
+
+function categoryForTypes(types: Set<string>): CommunityPluginCategory | undefined {
+  if (types.has("theme")) return undefined;
+  if (types.has("extension")) return "tool";
+  if (types.has("skill")) return "skill";
+  if (types.has("prompt")) return "prompt";
+  return undefined;
+}
+
+function buildCatalogEntry(options: {
+  name: string;
+  types: Set<string>;
+  description: string;
+  author?: string;
+  repositoryUrl?: string;
+  downloadsMonthly?: number;
+  publishedAt?: string;
+}): CommunityPluginEntry | undefined {
+  const category = categoryForTypes(options.types);
+  if (!category) return undefined;
+  return {
+    id: options.name,
+    source: `npm:${options.name}`,
+    name: options.name,
+    description: localized({
+      en: options.description,
+      "zh-CN": options.description,
+      "zh-TW": options.description,
+    }),
+    category,
+    risk: category === "tool" ? "review" : "low",
+    packageUrl: `${PI_CATALOG_ORIGIN}/packages/${options.name.split("/").map(encodeURIComponent).join("/")}`,
+    repositoryUrl: options.repositoryUrl && /^https:\/\/github\.com\//i.test(options.repositoryUrl)
+      ? decodeHtml(options.repositoryUrl)
+      : undefined,
+    capabilities: capabilitiesFor(options.types, category),
+    author: options.author || undefined,
+    downloadsMonthly: Number.isFinite(options.downloadsMonthly) ? options.downloadsMonthly : undefined,
+    publishedAt: options.publishedAt,
+    packageTypes: [...options.types],
+  };
+}
+
+function extractResultsSection(html: string): string {
+  const marker = /data-filter-region="results"/i.exec(html);
+  if (!marker || marker.index === undefined) return html;
+  return html.slice(marker.index);
+}
+
+function parseModernPiPackageRows(html: string): { entries: CommunityPluginEntry[]; rowCount: number } {
+  const resultsHtml = extractResultsSection(html);
+  const rows = resultsHtml.match(/<li\b[^>]*class="[^"]*\bpackage_rows_row\b[^"]*"[^>]*>[\s\S]*?<\/li>/gi) ?? [];
+  const entries: CommunityPluginEntry[] = [];
+
+  for (const row of rows) {
+    const name = textFromClass(row, "a", "package_rows_name");
+    if (!name) continue;
+
+    const kindText = textFromClass(row, "span", "package_bits_kind") ?? "";
+    const types = parseKindLabels(kindText);
+    if (!types.size) continue;
+
+    const description = textFromClass(row, "p", "package_rows_description") ?? "";
+    const downloadsBlock = row.match(/<span\b[^>]*class="[^"]*\bpackage_bits_downloads\b[^"]*"[^>]*>[\s\S]*?<\/span>/i)?.[0] ?? "";
+    const downloadsTitle = attribute(downloadsBlock, "title")
+      ?? textFromClass(row, "span", "package_bits_visuallyHidden")
+      ?? "";
+    const downloadsMatch = downloadsTitle.match(/([\d,]+)\s+downloads/i);
+    const downloadsMonthly = downloadsMatch ? Number.parseInt(downloadsMatch[1].replace(/,/g, ""), 10) : Number.NaN;
+
+    const meta = row.match(/<div\b[^>]*class="[^"]*\bpackage_rows_meta\b[^"]*"[^>]*>([\s\S]*?)<\/div>/i)?.[1] ?? "";
+    const author = [...meta.matchAll(/<span\b([^>]*)>([\s\S]*?)<\/span>/gi)]
+      .filter((match) => !/\bpackage_bits_kind\b/i.test(match[1]))
+      .map((match) => decodeHtml(match[2]))
+      .find((value) => Boolean(value) && !/^v\d/i.test(value) && !/\bago$|^last\s+/i.test(value));
+
+    const repositoryUrl = [...row.matchAll(/<a\b[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi)]
+      .find((match) => /\brepo\b/i.test(decodeHtml(match[2])))?.[1];
+
+    const entry = buildCatalogEntry({
+      name,
+      types,
+      description,
+      author,
+      repositoryUrl,
+      downloadsMonthly,
+    });
+    if (entry) entries.push(entry);
+  }
+
+  return { entries, rowCount: rows.length };
+}
+
+function parseLegacyPiPackageCards(html: string): { entries: CommunityPluginEntry[]; cardCount: number } {
   const entries: CommunityPluginEntry[] = [];
   const cards = html.match(/<article\b[^>]*data-package-card="true"[\s\S]*?<\/article>/gi) ?? [];
 
@@ -81,14 +186,6 @@ export function parsePiPackageCatalogHtml(html: string): CommunityPluginEntry[] 
     if (!name) continue;
 
     const types = new Set((attribute(openTag, "data-package-types") ?? "").split(/\s+/).filter(Boolean));
-    if (types.has("theme")) continue;
-
-    let category: CommunityPluginCategory | undefined;
-    if (types.has("extension")) category = "tool";
-    else if (types.has("skill")) category = "skill";
-    else if (types.has("prompt")) category = "prompt";
-    if (!category) continue;
-
     const description = textFromClass(card, "p", "packages-desc") ?? "";
     const meta = card.match(/<div\b[^>]*class="[^"]*\bpackages-meta\b[^"]*"[^>]*>([\s\S]*?)<\/div>/i)?.[1] ?? "";
     const metaValues = [...meta.matchAll(/<span\b[^>]*>([\s\S]*?)<\/span>/gi)].map((match) => decodeHtml(match[1]));
@@ -97,25 +194,36 @@ export function parsePiPackageCatalogHtml(html: string): CommunityPluginEntry[] 
     const downloadsMonthly = Number.parseInt(attribute(openTag, "data-package-downloads") ?? "", 10);
     const publishedTimestamp = Number.parseInt(attribute(openTag, "data-package-date") ?? "", 10);
 
-    entries.push({
-      id: name,
-      source: `npm:${name}`,
+    const entry = buildCatalogEntry({
       name,
-      description: localized({ en: description, "zh-CN": description, "zh-TW": description }),
-      category,
-      risk: category === "tool" ? "review" : "low",
-      packageUrl: `${PI_CATALOG_ORIGIN}/packages/${name.split("/").map(encodeURIComponent).join("/")}`,
-      repositoryUrl: repositoryUrl && /^https:\/\/github\.com\//i.test(repositoryUrl)
-        ? decodeHtml(repositoryUrl)
-        : undefined,
-      capabilities: capabilitiesFor(types, category),
-      author: metaValues[0] || undefined,
-      downloadsMonthly: Number.isFinite(downloadsMonthly) ? downloadsMonthly : undefined,
+      types,
+      description,
+      author: metaValues[0],
+      repositoryUrl,
+      downloadsMonthly,
       publishedAt: Number.isFinite(publishedTimestamp) ? new Date(publishedTimestamp).toISOString() : undefined,
-      packageTypes: [...types],
     });
+    if (entry) entries.push(entry);
   }
-  return entries;
+  return { entries, cardCount: cards.length };
+}
+
+function hasRecognizableCatalogMarkup(html: string): boolean {
+  return /data-filter-region="results"|id="package-list"|package_rows_row|data-package-card="true"/i.test(html);
+}
+
+function reportedPositiveCount(html: string): boolean {
+  const countText = html.match(/data-filter-region="count"[^>]*>([\s\S]*?)<\/[^>]+>/i)?.[1];
+  if (!countText) return false;
+  const match = decodeHtml(countText).match(/([\d,]+)\s+package/i);
+  if (!match) return false;
+  return Number.parseInt(match[1].replace(/,/g, ""), 10) > 0;
+}
+
+export function parsePiPackageCatalogHtml(html: string): CommunityPluginEntry[] {
+  const modern = parseModernPiPackageRows(html);
+  if (modern.rowCount > 0) return modern.entries;
+  return parseLegacyPiPackageCards(html).entries;
 }
 
 function mergeCatalogEntries(groups: CommunityPluginEntry[][]): CommunityPluginEntry[] {
@@ -139,14 +247,20 @@ async function fetchCatalogType(type: (typeof CATALOG_TYPES)[number]): Promise<C
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
   if (!response.ok) throw new Error(`插件社区返回 HTTP ${response.status}`);
-  const entries = parsePiPackageCatalogHtml(await response.text());
-  if (!entries.length) throw new Error(`插件社区暂未返回 ${type} 类型组件`);
+  const html = await response.text();
+  const modern = parseModernPiPackageRows(html);
+  const legacy = modern.rowCount > 0 ? { entries: [], cardCount: 0 } : parseLegacyPiPackageCards(html);
+  const entries = modern.rowCount > 0 ? modern.entries : legacy.entries;
+  const matchedDomItems = modern.rowCount + legacy.cardCount;
+  if (matchedDomItems === 0 && (!hasRecognizableCatalogMarkup(html) || reportedPositiveCount(html))) {
+    throw new Error(`插件社区页面结构已变更，暂时无法解析 ${type} 分类`);
+  }
   return entries;
 }
 
 async function fetchCatalogSearch(query: string): Promise<CommunityPluginEntry[]> {
   const url = new URL("/packages", PI_CATALOG_ORIGIN);
-  url.searchParams.set("name", query);
+  url.searchParams.set("q", query);
   url.searchParams.set("sort", "downloads");
   const response = await fetch(url, {
     cache: "no-store",
@@ -215,20 +329,49 @@ export async function getCommunityPluginCatalog(
     return { entries: cached.entries, fetchedAt: cached.fetchedAt, source: "cache" };
   }
 
-  try {
-    const entries = mergeCatalogEntries(await Promise.all(CATALOG_TYPES.map(fetchCatalogType)));
-    const fetchedAt = new Date().toISOString();
-    globalThis.__magentPluginCatalogCache = { entries, fetchedAt, expiresAt: now + CATALOG_TTL_MS };
-    return { entries, fetchedAt, source: "live" };
-  } catch (error) {
+  const results = await Promise.allSettled(CATALOG_TYPES.map((type) => fetchCatalogType(type)));
+  const succeededGroups: CommunityPluginEntry[][] = [];
+  const failedTypes: string[] = [];
+  const failureReasons: string[] = [];
+
+  results.forEach((result, index) => {
+    const type = CATALOG_TYPES[index];
+    if (result.status === "fulfilled") {
+      succeededGroups.push(result.value);
+    } else {
+      failedTypes.push(type);
+      failureReasons.push(result.reason instanceof Error ? result.reason.message : String(result.reason));
+    }
+  });
+
+  if (succeededGroups.length === 0) {
     if (cached) {
       return {
         entries: cached.entries,
         fetchedAt: cached.fetchedAt,
         source: "cache",
-        warning: error instanceof Error ? error.message : String(error),
+        warning: failureReasons[0] ?? "插件社区目录暂时不可用",
       };
     }
-    throw error;
+    throw new Error(failureReasons[0] ?? "插件社区目录暂时不可用");
   }
+
+  const entries = mergeCatalogEntries(succeededGroups);
+  const fetchedAt = new Date().toISOString();
+  if (failedTypes.length === 0) {
+    globalThis.__magentPluginCatalogCache = { entries, fetchedAt, expiresAt: now + CATALOG_TTL_MS };
+    return { entries, fetchedAt, source: "live" };
+  }
+
+  // Keep a partial snapshot only when no previous full catalog is cached,
+  // and let it refresh sooner so recovered categories appear promptly.
+  if (!cached) {
+    globalThis.__magentPluginCatalogCache = { entries, fetchedAt, expiresAt: now + 60_000 };
+  }
+  return {
+    entries,
+    fetchedAt,
+    source: "live",
+    warning: `部分目录暂不可用（${failedTypes.join("、")}），已显示其余可用组件。`,
+  };
 }

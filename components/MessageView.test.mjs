@@ -11,6 +11,8 @@ const { renderToStaticMarkup } = await jiti.import("react-dom/server");
 const {
   MessageView,
   ThinkingBlock,
+  formatToolErrorDisplay,
+  formatToolPathPreview,
   formatUsage,
   getDeliveredToolImages,
   getModelDisplayName,
@@ -635,4 +637,25 @@ test("renders custom-message images as buttons that open a larger preview", () =
 
   assert.match(html, /<button[^>]+aria-label="Preview image"[^>]*>/);
   assert.match(html, /<img[^>]+src="data:image\/png;base64,YWJj"/);
+});
+
+test("shortens internal plugin skill paths in collapsed tool previews and folds multiline errors", () => {
+  assert.equal(
+    formatToolPathPreview("C:\\Users\\demo\\.pi\\agent\\npm\\node_modules\\pi-docparser\\skills\\parse-document\\SKILL.md"),
+    "pi-docparser · SKILL.md",
+  );
+  assert.equal(
+    formatToolPathPreview("/Users/demo/.pi/agent/skills/writing/SKILL.md"),
+    "skills · writing/SKILL.md",
+  );
+  assert.equal(formatToolPathPreview("E:\\thesis\\draft.docx"), "E:\\thesis\\draft.docx");
+
+  const folded = formatToolErrorDisplay(
+    "Failed reading C:\\Users\\demo\\.pi\\agent\\npm\\node_modules\\pi-docparser\\index.js\n    at Object.run (index.js:10:5)",
+  );
+  assert.equal(folded.summary, "Failed reading [pi-docparser]");
+  assert.match(folded.details ?? "", /at Object\.run/);
+
+  const concise = formatToolErrorDisplay("File not found");
+  assert.deepEqual(concise, { summary: "File not found" });
 });
