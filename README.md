@@ -4,7 +4,7 @@
 
 MeteorAgent (Magent) is a local browser-based AI coding assistant for Meteor API customers. It keeps projects and conversations on the user's computer while providing account login, automatic group/model sync, project workspaces, tools, skills, and a curated plugin community.
 
-Customer downloads: [dl.meteor21c.fun](https://dl.meteor21c.fun/)
+Customer downloads: [meteor21c.fun/agent](https://meteor21c.fun/agent/)
 
 ## Features
 
@@ -19,7 +19,7 @@ Customer downloads: [dl.meteor21c.fun](https://dl.meteor21c.fun/)
 
 ## Quick Start
 
-MeteorAgent requires Node.js 22.19.0 or newer. Most customers should download the launcher for their operating system from the [official download page](https://dl.meteor21c.fun/).
+Most customers should download the desktop installer from the [official download page](https://meteor21c.fun/agent/).
 
 For a command-line install, run:
 

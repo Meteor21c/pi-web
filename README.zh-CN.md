@@ -4,7 +4,7 @@
 
 MeteorAgent（简称 Magent）是面向流星 API 用户的本地 AI 编程助手。项目文件和会话默认留在用户电脑上，可在浏览器中继续对话、运行智能体、配置模型与资源，并查看项目文件。
 
-客户下载：[MeteorAgent 官方下载页](https://dl.meteor21c.fun/)
+客户下载：[MeteorAgent 官方下载页](https://meteor21c.fun/agent/)
 
 ## 功能
 
@@ -42,7 +42,7 @@ MeteorAgent（简称 Magent）是面向流星 API 用户的本地 AI 编程助�
 
 ## 快速开始
 
-MeteorAgent 要求 Node.js 22.19.0 或更高版本。普通用户请优先前往[官方下载页](https://dl.meteor21c.fun/)下载对应系统的启动器。
+普通用户请优先前往[官方下载页](https://meteor21c.fun/agent/)下载对应系统的桌面安装包。
 
 命令行安装方式：
 

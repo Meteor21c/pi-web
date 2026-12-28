@@ -22,7 +22,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 export function getMeteorAgentReleaseUrl(version: string): string | null {
   if (!parseStableVersion(version)) return null;
-  return "https://dl.meteor21c.fun/";
+  return "https://meteor21c.fun/agent/";
 }
 
 function readReleaseInfo(value: Record<string, unknown>) {
